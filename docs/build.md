@@ -11,7 +11,7 @@ source scripts/env/openhex_env.sh
 ## Where downloaded/installed files live (this VM)
 | Path | Contents |
 |---|---|
-| `~/Documents/Default Project/downloads/` | Central download folder: `sdks/v2.53.0.261127.zip` (QAIRT zip), `models/`, `references/` (see its `README.md`) |
+| `~/Documents/Default_Project/downloads/` | Central download folder: `sdks/v2.53.0.261127.zip` (QAIRT zip), `models/`, `references/` (see its `README.md`) |
 | `~/.local/openhex-tools/hexagon/6.7.0.0` | Hexagon SDK 6.7.0.0 |
 | `~/.local/openhex-tools/qairt/2.53.0.261127` | QAIRT/QNN SDK 2.53.0 (comparison A/B only) |
 | `~/.local/openhex-tools/android-ndk-r27c` | Android NDK r27c |

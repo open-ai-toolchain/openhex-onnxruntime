@@ -108,7 +108,7 @@ def main() -> int:
          '#else\n'
          '    status = create_not_supported_status();\n'
          '#endif',
-         '  } else if (strcmp(provider_name, "OpenHex") == 0) {\n'
+         '\n  } else if (strcmp(provider_name, "OpenHex") == 0) {\n'
          + MARKER_CPP + '\n'
          '#if defined(USE_OPENHEX)\n'
          '    options->provider_factories.push_back(OpenHexProviderFactoryCreator::Create(provider_options, &(options->value)));\n'

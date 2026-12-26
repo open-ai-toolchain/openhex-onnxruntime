@@ -32,7 +32,7 @@ CMakeBin="$(command -v cmake)"
 echo "cmake: $CMakeBin ($($CMakeBin --version | head -1))"
 echo "mode=$MODE src=$SRC build=$BUILD_DIR"
 
-EIGEN_DIR="${OPENHEX_EIGEN_PATH:-$HOME/Documents/Default Project/downloads/references/eigen-e7248b26a1ed53fa030c5c459f7ea095dfd276ac}"
+EIGEN_DIR="${OPENHEX_EIGEN_PATH:-$HOME/Documents/Default_Project/downloads/references/eigen-e7248b26a1ed53fa030c5c459f7ea095dfd276ac}"
 ARGS=(--build_dir "$BUILD_DIR" --config Release --update --build
       --android --android_abi arm64-v8a --android_api "$API"
       --android_sdk_path "$SDK" --android_ndk_path "$NDK"

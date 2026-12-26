@@ -1,0 +1,8 @@
+{
+  "run_id": "",
+  "device": {"model": "", "soc": "SM8550", "htp": "v73", "android": "", "firmware": ""},
+  "power": {"mode": "performance", "cpu_governor": "", "thermal_state": ""},
+  "toolchain": {"ort_version": "", "openhex_commit": "", "hexagon_sdk": "", "ndk": ""},
+  "command": "",
+  "notes": ""
+}

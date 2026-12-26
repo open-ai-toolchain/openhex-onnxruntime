@@ -1,0 +1,15 @@
+name: mnist
+model_id: mnist
+model_path: models/mnist/mnist-8.onnx
+source_url: https://github.com/onnx/models/tree/main/validated/vision/classification/mnist
+task: image_classification
+input:
+  shape: [1, 1, 28, 28]
+  dtype: float32
+  layout: NCHW
+dataset:
+  kind: synthetic_deterministic
+metrics: [top1, max_abs_err, cosine]
+run:
+  warmup: 20
+  runs: 200

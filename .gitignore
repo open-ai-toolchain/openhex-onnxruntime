@@ -1,0 +1,14 @@
+/build/
+/dist/
+/artifacts/
+/models/
+/datasets/
+*.onnx
+*.so
+*.a
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/
+.idea/

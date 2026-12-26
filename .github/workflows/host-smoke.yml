@@ -1,0 +1,19 @@
+name: host-smoke
+on: [push, pull_request]
+jobs:
+  smoke:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install python deps
+        run: python3 -m pip install --quiet numpy onnx
+      - name: C++ skeleton test (no SDK required)
+        run: |
+          g++ -std=c++17 -Isrc tests/cpp/test_ep_load.cc \
+            src/openhex_ep/openhex_ep_factory.cc \
+            src/openhex_ep/openhex_execution_provider.cc \
+            src/openhex_ep/graph/*.cc src/openhex_ep/runtime/*.cc \
+            src/openhex_ep/kernels/*.cc src/openhex_ep/utils/*.cc \
+            -o /tmp/test_ep_load && /tmp/test_ep_load
+      - name: Python scripts syntax
+        run: python3 -m py_compile scripts/eval/*.py tests/python/*.py

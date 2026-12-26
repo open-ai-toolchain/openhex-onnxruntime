@@ -1,0 +1,83 @@
+# OpenHex ONNX Runtime
+
+**OpenHex** (Open-Hex) is a **direct Hexagon NPU Execution Provider for ONNX Runtime**.
+
+- **No QNN dependency**: OpenHex calls the Hexagon NPU SDK / HTP / FastRPC path directly.
+- **Goal (v0.1)**: run 5 models end-to-end on SM8550 (HTP v73), compare against QNN and ORT CPU, and publish a reproducible package.
+- **Form factor**: a complete ONNX Runtime package/build that customers can use independently (OpenHex ONNX Runtime).
+
+> This project is not affiliated with or endorsed by Qualcomm. "Hexagon" is used as a descriptive platform reference.
+
+## v0.1 Scope
+
+**Must-run comparison models (locked):**
+1. MNIST
+2. MobileNetV2-1.0
+3. SqueezeNet 1.1
+4. ResNet50-v2-7
+5. SSD-MobileNetV1 (fallback: Tiny-YOLOv3, only if blocked; must be documented)
+
+**Comparison matrix (locked):**
+- **A. QNN (native QNN SDK direct run)**
+- **B. ONNX Runtime + QNN EP** (main ORT-to-ORT baseline)
+- **C. OpenHex ONNX Runtime** (this project)
+- **D. ONNX Runtime + CPU EP (FP32)** (**golden**, correctness + perf baseline)
+
+## Status
+
+This repository currently contains the v0.1 skeleton (EP scaffolding, build scripts, model/eval scripts, report templates). Real HTP execution requires:
+- Android NDK
+- Hexagon NPU SDK (local, not committed)
+- SM8550 Android device with `adb`
+
+## Repo Layout
+
+- `src/openhex_ep/` - OpenHex EP implementation (no QNN deps)
+- `src/runner/` - `openhex_run` / `openhex_bench`
+- `scripts/` - build, deploy, model download, evaluation
+- `benchmarks/` - model configs + report templates
+- `docs/` - architecture/build/benchmark docs
+- `third_party/` - local dependency notes (SDKs not vendored)
+
+## Quick Start (after prerequisites)
+
+```bash
+# 1) Host deps
+./scripts/env/check_host_deps.sh
+
+# 2) Download & verify models
+./scripts/models/download_models.sh --lock scripts/models/models.lock.json --out models/
+./scripts/models/verify_models.sh --lock scripts/models/models.lock.json --models-dir models
+
+# 3) Build (Android arm64)
+export ANDROID_NDK=/path/to/android-ndk
+export HEXAGON_SDK_ROOT=/path/to/hexagon-sdk
+export ORT_ROOT=/path/to/onnxruntime-android-arm64
+./scripts/build/build_openhex_android.sh --api 31
+
+# 4) Package & deploy
+./scripts/build/package_android.sh --build-dir build/android-arm64 --out dist/android-arm64
+./scripts/device/deploy_adb.sh --dist dist/android-arm64
+
+# 5) Run v0.1 full comparison (A/B/C/D where available)
+./scripts/eval/run_all_v01.sh --out artifacts/v01_$(date +%Y%m%d_%H%M%S)
+
+# 6) Summarize
+python3 scripts/eval/compare_backends.py --in artifacts/v01_*/results.csv --out artifacts/v01_*/summary.md
+```
+
+## Measurement Policy (v0.1)
+
+- Warmup: 20, measured runs: 200
+- Report: p50/p90/p95/p99, mean, throughput, RSS peak, load/compile/init time
+- Fixed power/perf mode; record thermal/frequency notes
+- Golden: ORT CPU FP32
+
+## Design Boundary (v0.1)
+
+- **Not implemented in v0.1**: concurrent `llama.cpp + OpenHex` on same NPU with priority/preemption runtime.
+- **Reserved in design**: priority/perf profile/arbiter hooks and slice points (see `docs/architecture.md`).
+
+## License
+
+MIT (see `LICENSE`). Third-party components (ONNX Runtime, Hexagon SDK, model files) retain their own licenses.

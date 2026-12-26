@@ -11,7 +11,8 @@
 
   onnxruntime_add_static_library(onnxruntime_providers_openhex ${onnxruntime_providers_openhex_cc_srcs})
   onnxruntime_add_include_to_target(onnxruntime_providers_openhex
-    onnxruntime_common onnxruntime_framework onnx onnx_proto protobuf::libprotobuf-lite)
+    onnxruntime_common onnxruntime_framework onnx onnx_proto protobuf::libprotobuf-lite
+    Boost::mp11 flatbuffers::flatbuffers)
   add_dependencies(onnxruntime_providers_openhex onnx ${onnxruntime_EXTERNAL_DEPENDENCIES})
   target_include_directories(onnxruntime_providers_openhex PRIVATE
     ${ONNXRUNTIME_ROOT}

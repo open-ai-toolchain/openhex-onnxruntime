@@ -97,7 +97,6 @@ onnxruntime::common::Status OpenHexExecutionProvider::Compile(
     const std::vector<FusedNodeAndGraph>& fused_nodes_and_graphs,
     std::vector<onnxruntime::NodeComputeInfo>& node_compute_funcs) {
   for (const auto& entry : fused_nodes_and_graphs) {
-    const auto& fused_node = entry.fused_node.get();
     const auto& graph = entry.filtered_graph.get();
 
     std::vector<std::string> names, ops, domains;

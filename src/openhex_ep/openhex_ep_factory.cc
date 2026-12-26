@@ -23,25 +23,3 @@ std::unordered_map<std::string, std::string> ParseProviderOptions(const std::str
 }
 
 }  // namespace openhex
-
-#if defined(OPENHEX_WITH_ORT_INTERNAL)
-namespace onnxruntime {
-
-OpenHexProviderFactory::OpenHexProviderFactory(const ProviderOptions& provider_options)
-    : provider_options_(provider_options) {}
-
-std::unique_ptr<IExecutionProvider> OpenHexProviderFactory::CreateProvider() {
-  openhex::SessionOptions opts;
-  auto it = provider_options_.find("priority");
-  if (it != provider_options_.end()) opts.priority = it->second;
-  it = provider_options_.find("perf_profile");
-  if (it != provider_options_.end()) opts.perf_profile = it->second;
-  it = provider_options_.find("max_slice_ms");
-  if (it != provider_options_.end()) opts.max_slice_ms = std::stoi(it->second);
-  it = provider_options_.find("arbiter_endpoint");
-  if (it != provider_options_.end()) opts.arbiter_endpoint = it->second;
-  return std::make_unique<openhex::OpenHexExecutionProvider>(opts);
-}
-
-}  // namespace onnxruntime
-#endif

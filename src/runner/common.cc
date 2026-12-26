@@ -63,4 +63,15 @@ std::vector<float> MakeDeterministicInput(const std::vector<int64_t>& shape) {
   return data;
 }
 
+std::vector<uint8_t> MakeDeterministicInputU8(const std::vector<int64_t>& shape) {
+  std::size_t count = 1;
+  for (auto d : shape) count *= static_cast<std::size_t>(d);
+  std::vector<uint8_t> data(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    // Deterministic 0..255 sequence; identical across backends (e.g. SSD uint8 input).
+    data[i] = static_cast<uint8_t>(((i * 1103515245u + 12345u) >> 16) & 0xffu);
+  }
+  return data;
+}
+
 }  // namespace openhex_runner

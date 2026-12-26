@@ -28,8 +28,10 @@
 - **Host toolchain ready**: git/cmake/ninja/adb, Android NDK r27c, Hexagon SDK 6.7.0.0 (`~/.local/openhex-tools/hexagon/6.7.0.0`), QAIRT/QNN SDK 2.53.0.261127 (`~/.local/openhex-tools/qairt/2.53.0.261127`, comparison A/B only).
 - **Models**: all 5 locked ONNX models downloaded + sha256-pinned; Tiny-YOLOv3 fallback also cached.
 - **Column A (QNN native)**: QAIRT converter + runtime installed. MNIST, MobileNetV2, SqueezeNet, ResNet50-v2 convert to DLC and match ORT CPU golden on host (`artifacts/qnn_host_validation/report.md`). SSD-MobileNetV1 conversion is blocked by ONNX `Loop` ops (`onnx_loop`); Tiny-YOLOv3-11 fallback also contains `Loop`/NMS, so A is `N/A` for M-05 with reason documented.
-- **Columns B/C (ORT+QNN EP / OpenHex ORT)**: Android arm64 ORT builds pending; OpenHex EP source is integrated into `~/openhex-src/onnxruntime-openhex` (HTP kernels pending T-010).
-- **On-device runs**: require an SM8550 connected via `adb` (`adb devices` currently empty).
+- **Column B (ORT+QNN EP)**: Android arm64 ORT built (`dist/ort-qnn-android-arm64/`) and verified on **Xiaomi 13 / SM8550 (Android 16)** over wireless ADB; QNN EP runs HTP v73 for MNIST/MobileNetV2/SqueezeNet/ResNet50-v2 (static batch=1 copies for dynamic-batch models). Requires `backend_path=libQnnHtp.so`, `soc_model=43`; do not shadow `libcdsprpc.so`.
+- **Column C (OpenHex ORT)**: Android arm64 OpenHex ONNX Runtime built (`dist/ort-openhex-android-arm64/`) with `OpenHexExecutionProvider` registered, but **HTP kernels are still pending T-010**; device runs currently fall back to CPU EP and C is reported as N/A.
+- **Column D (ORT CPU FP32)**: all 5 locked models executed on SM8550 and match host FP32 golden (cosine 1.0).
+- **Device report**: `benchmarks/reports/device_v01_summary.md` + `device_v01_results.csv` (A/B/C/D, with blockers documented). On-device B/C/A summary: A 4/5 (SSD blocked by ONNX Loop), B QNN EP 4 full-HTP + SSD partial 45/249 nodes, C N/A (T-010), D 5/5.
 
 ## Repo Layout
 

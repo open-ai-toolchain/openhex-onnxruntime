@@ -7,6 +7,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <onnxruntime_cxx_api.h>
@@ -23,6 +24,12 @@ void ConfigureEp(Ort::SessionOptions& session_options, const std::string& ep) {
   if (ep == "openhex") {
     const char* env = std::getenv("OPENHEX_PROVIDER_OPTIONS");
     if (env) opts["priority"] = env;  // e.g. "high" (reserved in v0.1)
+  } else if (ep == "qnn") {
+    // ORT QNN EP requires backend_path (e.g. libQnnHtp.so); pass via env.
+    if (const char* v = std::getenv("QNN_BACKEND_PATH")) opts["backend_path"] = v;
+    if (const char* v = std::getenv("QNN_HTP_ARCH")) opts["htp_arch"] = v;
+    if (const char* v = std::getenv("QNN_SOC_MODEL")) opts["soc_model"] = v;
+    if (const char* v = std::getenv("QNN_PROFILING_LEVEL")) opts["profiling_level"] = v;
   }
   try {
     session_options.AppendExecutionProvider(openhex_runner::ProviderName(ep), opts);
@@ -51,7 +58,14 @@ void WriteJson(const std::string& path, const std::string& content) {
 int main(int argc, char** argv) {
   try {
     auto opt = openhex_runner::ParseArgs(argc, argv);
-    Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "openhex_bench");
+    OrtLoggingLevel ort_log_level = ORT_LOGGING_LEVEL_WARNING;
+    if (const char* lvl = std::getenv("OPENHEX_ORT_LOG_LEVEL")) {
+      std::string s(lvl);
+      if (s == "verbose") ort_log_level = ORT_LOGGING_LEVEL_VERBOSE;
+      else if (s == "info") ort_log_level = ORT_LOGGING_LEVEL_INFO;
+      else if (s == "error") ort_log_level = ORT_LOGGING_LEVEL_ERROR;
+    }
+    Ort::Env env(ort_log_level, "openhex_bench");
     Ort::SessionOptions so;
     so.SetIntraOpNumThreads(opt.intra_op_threads);
     ConfigureEp(so, opt.ep);
@@ -67,10 +81,19 @@ int main(int argc, char** argv) {
     auto input_dims = input_type.GetShape();
     if (!opt.input_shape.empty()) input_dims = openhex_runner::ParseShape(opt.input_shape);
 
-    auto input_data = openhex_runner::MakeDeterministicInput(input_dims);
     Ort::MemoryInfo mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-    Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
-        mem_info, input_data.data(), input_data.size(), input_dims.data(), input_dims.size());
+    std::vector<float> input_data_f;
+    std::vector<uint8_t> input_data_u8;
+    Ort::Value input_tensor{nullptr};
+    if (input_type.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8) {
+      input_data_u8 = openhex_runner::MakeDeterministicInputU8(input_dims);
+      input_tensor = Ort::Value::CreateTensor<uint8_t>(
+          mem_info, input_data_u8.data(), input_data_u8.size(), input_dims.data(), input_dims.size());
+    } else {
+      input_data_f = openhex_runner::MakeDeterministicInput(input_dims);
+      input_tensor = Ort::Value::CreateTensor<float>(
+          mem_info, input_data_f.data(), input_data_f.size(), input_dims.data(), input_dims.size());
+    }
 
     const char* input_names[] = {input_name.get()};
     const char* output_names[] = {output_name.get()};

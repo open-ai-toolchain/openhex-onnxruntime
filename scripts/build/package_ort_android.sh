@@ -33,8 +33,12 @@ cp -f "$SRC"/include/onnxruntime/core/session/*.h "$OUT/include/" 2>/dev/null ||
 cp -f "$ROOT"/benchmarks/configs/*.yaml "$OUT/configs/"
 cp -f "$ROOT"/scripts/eval/*.sh "$ROOT"/scripts/eval/*.py "$OUT/scripts/" 2>/dev/null || true
 # Runners link openhex_ep which links the Hexagon fastrpc client library.
+# Do NOT ship the Hexagon SDK's host/stub libcdsprpc.so in lib/ (it shadows the device's
+# /vendor/lib64/libcdsprpc.so and breaks QNN HTP unsigned-PD creation). Keep it only for
+# reference under hexagon/; device runtime resolves the system library.
 if [[ -f "$HEXAGON_SDK_ROOT/ipc/fastrpc/remote/ship/android_aarch64/libcdsprpc.so" ]]; then
-  cp -f "$HEXAGON_SDK_ROOT/ipc/fastrpc/remote/ship/android_aarch64/libcdsprpc.so" "$OUT/lib/"
+  mkdir -p "$OUT/hexagon"
+  cp -f "$HEXAGON_SDK_ROOT/ipc/fastrpc/remote/ship/android_aarch64/libcdsprpc.so" "$OUT/hexagon/libcdsprpc.so"
 fi
 
 if [[ "$MODE" == "qnn" ]]; then

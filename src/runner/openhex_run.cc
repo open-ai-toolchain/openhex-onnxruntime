@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
+#include <unordered_map>
 
 #include <onnxruntime_cxx_api.h>
 
@@ -16,19 +17,37 @@ int main(int argc, char** argv) {
     Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "openhex_run");
     Ort::SessionOptions so;
     so.SetIntraOpNumThreads(opt.intra_op_threads);
-    if (opt.ep != "cpu") so.AppendExecutionProvider(openhex_runner::ProviderName(opt.ep), {});
+    if (opt.ep != "cpu") {
+      std::unordered_map<std::string, std::string> ep_opts;
+      if (opt.ep == "qnn") {
+        if (const char* v = std::getenv("QNN_BACKEND_PATH")) ep_opts["backend_path"] = v;
+        if (const char* v = std::getenv("QNN_HTP_ARCH")) ep_opts["htp_arch"] = v;
+        if (const char* v = std::getenv("QNN_SOC_MODEL")) ep_opts["soc_model"] = v;
+      }
+      so.AppendExecutionProvider(openhex_runner::ProviderName(opt.ep), ep_opts);
+    }
 
     Ort::Session session(env, opt.model.c_str(), so);
     Ort::AllocatorWithDefaultOptions allocator;
     auto input_name = session.GetInputNameAllocated(0, allocator);
     auto output_name = session.GetOutputNameAllocated(0, allocator);
-    auto input_dims = session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+    auto input_info = session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo();
+    auto input_dims = input_info.GetShape();
     if (!opt.input_shape.empty()) input_dims = openhex_runner::ParseShape(opt.input_shape);
 
-    auto input_data = openhex_runner::MakeDeterministicInput(input_dims);
     Ort::MemoryInfo mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-    Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
-        mem_info, input_data.data(), input_data.size(), input_dims.data(), input_dims.size());
+    std::vector<float> input_data_f;
+    std::vector<uint8_t> input_data_u8;
+    Ort::Value input_tensor{nullptr};
+    if (input_info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8) {
+      input_data_u8 = openhex_runner::MakeDeterministicInputU8(input_dims);
+      input_tensor = Ort::Value::CreateTensor<uint8_t>(
+          mem_info, input_data_u8.data(), input_data_u8.size(), input_dims.data(), input_dims.size());
+    } else {
+      input_data_f = openhex_runner::MakeDeterministicInput(input_dims);
+      input_tensor = Ort::Value::CreateTensor<float>(
+          mem_info, input_data_f.data(), input_data_f.size(), input_dims.data(), input_dims.size());
+    }
 
     const char* input_names[] = {input_name.get()};
     const char* output_names[] = {output_name.get()};

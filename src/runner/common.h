@@ -19,5 +19,7 @@ struct Options {
 Options ParseArgs(int argc, char** argv);
 std::vector<int64_t> ParseShape(const std::string& s);
 std::vector<float> MakeDeterministicInput(const std::vector<int64_t>& shape);
+// Map CLI aliases to ORT provider names: qnn -> "QNN", openhex -> "OpenHex".
+std::string ProviderName(const std::string& ep);
 
 }  // namespace openhex_runner

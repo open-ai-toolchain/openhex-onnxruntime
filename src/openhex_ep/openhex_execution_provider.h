@@ -11,7 +11,7 @@
 #include "openhex_ep/runtime/profiler.h"
 
 #if defined(OPENHEX_WITH_ORT_INTERNAL)
-#include "onnxruntime/core/framework/execution_provider.h"
+#include "core/framework/execution_provider.h"
 #endif
 
 namespace openhex {

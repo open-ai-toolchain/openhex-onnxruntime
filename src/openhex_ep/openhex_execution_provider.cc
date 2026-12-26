@@ -7,10 +7,10 @@
 #include "openhex_ep/utils/logging.h"
 
 #if defined(OPENHEX_WITH_ORT_INTERNAL)
-#include "onnxruntime/core/graph/constants.h"
-#include "onnxruntime/core/graph/graph_viewer.h"
-#include "onnxruntime/core/framework/compute_capability.h"
-#include "onnxruntime/core/framework/node_index_info.h"
+#include "core/graph/constants.h"
+#include "core/graph/graph_viewer.h"
+#include "core/framework/compute_capability.h"
+#include "core/framework/node_index_info.h"
 #endif
 
 namespace openhex {

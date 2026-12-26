@@ -8,6 +8,19 @@ source scripts/env/openhex_env.sh
 ```
 `setup_tools.sh` extracts `git/cmake/ninja/adb` from Ubuntu `.deb` packages plus Google `platform-tools` into `~/.local/openhex-tools`; Android NDK r27c can be downloaded directly from dl.google.com into `~/.local/openhex-tools/android-ndk-r27c`.
 
+## Where downloaded/installed files live (this VM)
+| Path | Contents |
+|---|---|
+| `~/Documents/Default Project/downloads/` | Central download folder: `sdks/v2.53.0.261127.zip` (QAIRT zip), `models/`, `references/` (see its `README.md`) |
+| `~/.local/openhex-tools/hexagon/6.7.0.0` | Hexagon SDK 6.7.0.0 |
+| `~/.local/openhex-tools/qairt/2.53.0.261127` | QAIRT/QNN SDK 2.53.0 (comparison A/B only) |
+| `~/.local/openhex-tools/android-ndk-r27c` | Android NDK r27c |
+| `~/.local/openhex-tools/android-sdk` | Android SDK cmdline-tools + platform-tools |
+| `~/openhex-src/onnxruntime` | ORT v1.20.1 source (column B) |
+| `~/openhex-src/onnxruntime-openhex` | ORT v1.20.1 + OpenHex EP (column C) |
+| `~/openhex-src/builds/` | Out-of-tree ORT Android build outputs/logs |
+| `openhex-onnxruntime/models/` | 5 locked ONNX models (+ Tiny-YOLOv3 fallback) |
+
 ## Dependencies (user-provided, not vendored)
 | Dependency | Env var | Notes |
 |---|---|---|

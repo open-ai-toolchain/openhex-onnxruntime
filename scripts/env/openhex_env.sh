@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Source this file to activate user-local OpenHex toolchain.
 TOOLS="${OPENHEX_TOOLS_HOME:-$HOME/.local/openhex-tools}"
-export PATH="$TOOLS/bin:$PATH"
+export PATH="$HOME/.local/bin:$TOOLS/bin:$PATH"   # ~/.local/bin: cmake 3.30.5 (ORT requires >=3.26)
 export LD_LIBRARY_PATH="$TOOLS/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
 export CMAKE_ROOT="$TOOLS/usr/share/cmake-3.22"
 export GIT_EXEC_PATH="$TOOLS/usr/lib/git-core"

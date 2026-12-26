@@ -7,7 +7,7 @@
 
 #include <onnxruntime_cxx_api.h>
 
-#include "src/runner/common.h"
+#include "runner/common.h"
 
 int main(int argc, char** argv) {
   try {
@@ -16,7 +16,7 @@ int main(int argc, char** argv) {
     Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "openhex_run");
     Ort::SessionOptions so;
     so.SetIntraOpNumThreads(opt.intra_op_threads);
-    if (opt.ep != "cpu") so.AppendExecutionProvider(opt.ep, {});
+    if (opt.ep != "cpu") so.AppendExecutionProvider(openhex_runner::ProviderName(opt.ep), {});
 
     Ort::Session session(env, opt.model.c_str(), so);
     Ort::AllocatorWithDefaultOptions allocator;

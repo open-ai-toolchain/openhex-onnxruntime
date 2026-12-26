@@ -11,7 +11,7 @@
 
 #include <onnxruntime_cxx_api.h>
 
-#include "src/runner/common.h"
+#include "runner/common.h"
 
 namespace {
 
@@ -25,7 +25,7 @@ void ConfigureEp(Ort::SessionOptions& session_options, const std::string& ep) {
     if (env) opts["priority"] = env;  // e.g. "high" (reserved in v0.1)
   }
   try {
-    session_options.AppendExecutionProvider(ep, opts);
+    session_options.AppendExecutionProvider(openhex_runner::ProviderName(ep), opts);
   } catch (const Ort::Exception& e) {
     throw std::runtime_error("Failed to enable EP '" + ep + "': " + e.what());
   }

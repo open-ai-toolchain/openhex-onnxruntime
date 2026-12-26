@@ -9,10 +9,11 @@ import sys
 from pathlib import Path
 
 MARKER = "# OpenHex ONNX Runtime integration (direct Hexagon NPU, no QNN dependency)"
+MARKER_CPP = "// OpenHex ONNX Runtime integration (direct Hexagon NPU, no QNN dependency)"
 
 
 def insert_once(text: str, anchor: str, addition: str) -> str:
-    if MARKER in addition and addition.strip() in text:
+    if addition.strip() in text:
         return text
     if anchor not in text:
         raise RuntimeError(f"Anchor not found:\n{anchor}")
@@ -86,18 +87,18 @@ def main() -> int:
     # 5. Provider type constant + availability reporting.
     patch_file(src / "include" / "onnxruntime" / "core" / "graph" / "constants.h", [
         ('constexpr const char* kQnnExecutionProvider = "QNNExecutionProvider";',
-         '\n' + MARKER + '\nconstexpr const char* kOpenHexExecutionProvider = "OpenHexExecutionProvider";'),
+         '\n' + MARKER_CPP + '\nconstexpr const char* kOpenHexExecutionProvider = "OpenHexExecutionProvider";'),
     ])
     patch_file(src / "onnxruntime" / "core" / "providers" / "get_execution_providers.cc", [
         ('        {\n            kQnnExecutionProvider,\n#ifdef USE_QNN\n            true,\n#else\n            false,\n#endif\n        },',
-         '\n' + MARKER + '\n        {\n            kOpenHexExecutionProvider,\n'
+         '\n' + MARKER_CPP + '\n        {\n            kOpenHexExecutionProvider,\n'
          '#ifdef USE_OPENHEX\n            true,\n#else\n            false,\n#endif\n        },'),
     ])
 
     # 6. Factory creator declaration + C API registration.
     patch_file(src / "onnxruntime" / "core" / "providers" / "provider_factory_creators.h", [
         ('#if defined(USE_QNN)\n#include "core/providers/qnn/qnn_provider_factory_creator.h"\n#endif',
-         '\n' + MARKER + '\n#if defined(USE_OPENHEX)\n'
+         '\n' + MARKER_CPP + '\n#if defined(USE_OPENHEX)\n'
          '#include "core/providers/openhex/openhex_provider_factory_creator.h"\n#endif'),
     ])
     patch_file(src / "onnxruntime" / "core" / "session" / "provider_registration.cc", [
@@ -108,7 +109,7 @@ def main() -> int:
          '    status = create_not_supported_status();\n'
          '#endif',
          '  } else if (strcmp(provider_name, "OpenHex") == 0) {\n'
-         + MARKER + '\n'
+         + MARKER_CPP + '\n'
          '#if defined(USE_OPENHEX)\n'
          '    options->provider_factories.push_back(OpenHexProviderFactoryCreator::Create(provider_options, &(options->value)));\n'
          '#else\n'

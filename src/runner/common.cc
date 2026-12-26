@@ -1,4 +1,4 @@
-#include "src/runner/common.h"
+#include "runner/common.h"
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -44,6 +44,12 @@ std::vector<int64_t> ParseShape(const std::string& s) {
     if (!tok.empty()) shape.push_back(std::stoll(tok));
   }
   return shape;
+}
+
+std::string ProviderName(const std::string& ep) {
+  if (ep == "qnn") return "QNN";
+  if (ep == "openhex") return "OpenHex";
+  return ep;
 }
 
 std::vector<float> MakeDeterministicInput(const std::vector<int64_t>& shape) {

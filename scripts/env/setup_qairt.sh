@@ -6,7 +6,7 @@ set -euo pipefail
 
 VER="${QAIRT_VERSION:-2.53.0.261127}"
 URL="${QAIRT_ZIP_URL:-https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/2.53.0.261127/v2.53.0.261127.zip}"
-ZIP="${QAIRT_ZIP_PATH:-/tmp/opencode/v2.53.0.261127.zip}"
+ZIP="${QAIRT_ZIP_PATH:-$HOME/Documents/Default Project/downloads/sdks/v2.53.0.261127.zip}"
 TOOLS="${OPENHEX_TOOLS_HOME:-$HOME/.local/openhex-tools}"
 DEST="$TOOLS/qairt/$VER"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

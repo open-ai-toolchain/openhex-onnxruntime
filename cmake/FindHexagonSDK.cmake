@@ -22,12 +22,12 @@ find_path(HEXAGON_SDK_INCLUDE_DIR
   PATHS
     "${_hsd}/incs"
     "${_hsd}/rtos/q6/core/inc"
-  NO_DEFAULT_PATH
+  NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH
 )
 find_path(HEXAGON_FASTRPC_INCLUDE_DIR
   NAMES mmdefs.h
   PATHS "${_hsd}/ipc/fastrpc/incs" "${_hsd}/incs"
-  NO_DEFAULT_PATH
+  NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH
 )
 find_library(HEXAGON_SDK_FASTRPC_LIB
   NAMES cdsprpc adsprpc
@@ -36,7 +36,7 @@ find_library(HEXAGON_SDK_FASTRPC_LIB
     "${_hsd}/ipc/fastrpc/remote/ship/android"
     "${_hsd}/ipc/fastrpc/remote"
     "${_hsd}/ipc/fastrpc/lib"
-  NO_DEFAULT_PATH
+  NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH
 )
 if(HEXAGON_TOOLS_ROOT AND NOT HEXAGON_TOOLS_CMAKE)
   set(HEXAGON_TOOLS_CMAKE "${HEXAGON_TOOLS_ROOT}/Tools/cmake")

@@ -13,7 +13,9 @@
   onnxruntime_add_include_to_target(onnxruntime_providers_openhex
     onnxruntime_common onnxruntime_framework onnx onnx_proto protobuf::libprotobuf-lite)
   add_dependencies(onnxruntime_providers_openhex onnx ${onnxruntime_EXTERNAL_DEPENDENCIES})
-  target_include_directories(onnxruntime_providers_openhex PRIVATE ${ONNXRUNTIME_ROOT})
+  target_include_directories(onnxruntime_providers_openhex PRIVATE
+    ${ONNXRUNTIME_ROOT}
+    ${ONNXRUNTIME_ROOT}/core/providers/openhex)
   set_target_properties(onnxruntime_providers_openhex PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON

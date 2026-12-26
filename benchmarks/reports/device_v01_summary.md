@@ -1,7 +1,7 @@
 # OpenHex v0.1 — SM8550 Device Report (device_v01)
 
 Device: **Xiaomi 13 (2211133C / fuxi)**, **Snapdragon 8 Gen 2 (SM8550)**, HTP v73, Android 16 (SDK 36), arm64-v8a  
-Runtime: ORT v1.20.1 (OpenHex commit ``), QAIRT/QNN SDK 2.53.0.261127, Hexagon SDK 6.7.0.0, Android NDK r27c  
+Runtime: ORT v1.20.1 (OpenHex commit `91529fc`), QAIRT/QNN SDK 2.53.0.261127, Hexagon SDK 6.7.0.0, Android NDK r27c  
 Policy: warmup 20 / measured runs 200 (A uses qairt-throughput-net-run duration 2s); precision A/B = HTP FP16 default, D = CPU FP32 golden  
 Models: MobileNetV2/ResNet50-v2 ran as static batch=1 copies (original ONNX has dynamic batch); SSD-MobileNetV1 input is NHWC uint8.
 

@@ -21,7 +21,8 @@ for m in spec['models']:
     assert os.path.isfile(p), f"Missing model: {p}"
     with open(p, 'rb') as fp:
         head = fp.read(16)
-    assert head.startswith(b'\x08\x07'), f"Invalid protobuf header: {p}"
+    # ONNX protobuf ModelProto typically starts with ir_version field tag (0x08).
+    assert len(head) >= 8 and head[0] == 0x08, f"Invalid ONNX protobuf header: {p}"
     h = hashlib.sha256(open(p, 'rb').read()).hexdigest()
     if m.get('sha256'):
         assert h == m['sha256'], f"Checksum mismatch: {p}"

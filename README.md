@@ -25,10 +25,11 @@
 
 ## Status
 
-This repository currently contains the v0.1 skeleton (EP scaffolding, build scripts, model/eval scripts, report templates). Real HTP execution requires:
-- Android NDK
-- Hexagon NPU SDK (local, not committed)
-- SM8550 Android device with `adb`
+- **Host toolchain ready**: git/cmake/ninja/adb, Android NDK r27c, Hexagon SDK 6.7.0.0 (`~/.local/openhex-tools/hexagon/6.7.0.0`), QAIRT/QNN SDK 2.53.0.261127 (`~/.local/openhex-tools/qairt/2.53.0.261127`, comparison A/B only).
+- **Models**: all 5 locked ONNX models downloaded + sha256-pinned; Tiny-YOLOv3 fallback also cached.
+- **Column A (QNN native)**: QAIRT converter + runtime installed. MNIST, MobileNetV2, SqueezeNet, ResNet50-v2 convert to DLC and match ORT CPU golden on host (`artifacts/qnn_host_validation/report.md`). SSD-MobileNetV1 conversion is blocked by ONNX `Loop` ops (`onnx_loop`); Tiny-YOLOv3-11 fallback also contains `Loop`/NMS, so A is `N/A` for M-05 with reason documented.
+- **Columns B/C (ORT+QNN EP / OpenHex ORT)**: Android arm64 ORT builds pending; OpenHex EP source is integrated into `~/openhex-src/onnxruntime-openhex` (HTP kernels pending T-010).
+- **On-device runs**: require an SM8550 connected via `adb` (`adb devices` currently empty).
 
 ## Repo Layout
 
@@ -42,12 +43,18 @@ This repository currently contains the v0.1 skeleton (EP scaffolding, build scri
 ## Quick Start (after prerequisites)
 
 ```bash
-# 1) Host deps
+# 1) Host deps (auto-detect Hexagon + QAIRT SDK under ~/.local/openhex-tools)
+source scripts/env/openhex_env.sh
 ./scripts/env/check_host_deps.sh
+./scripts/env/setup_qairt.sh   # only if QAIRT 2.53.0.261127 is not extracted yet
 
 # 2) Download & verify models
 ./scripts/models/download_models.sh --lock scripts/models/models.lock.json --out models/
 ./scripts/models/verify_models.sh --lock scripts/models/models.lock.json --models-dir models
+
+# 2b) Column A conversion/validation (QAIRT SDK)
+./scripts/eval/convert_qnn_models.sh
+python3 scripts/eval/validate_qnn_conversion.py   # host CPU check vs ORT golden
 
 # 3) Build (Android arm64)
 export ANDROID_NDK=/path/to/android-ndk

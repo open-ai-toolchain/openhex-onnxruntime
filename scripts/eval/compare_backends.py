@@ -22,6 +22,15 @@ def fmt(rows, ep, key):
     return "N/A"
 
 
+def cell(rows, ep):
+    """p50/p95 if available; otherwise show the mean (e.g. QAIRT throughput tool)."""
+    p50, p95 = fmt(rows, ep, "latency_p50_ms"), fmt(rows, ep, "latency_p95_ms")
+    if p50 != "N/A" or p95 != "N/A":
+        return f"{p50}/{p95}"
+    mean = fmt(rows, ep, "latency_mean_ms")
+    return f"mean {mean}" if mean != "N/A" else "N/A"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--in", dest="inp", required=True)
@@ -36,7 +45,7 @@ def main():
     lines += ["| Model | " + " | ".join(label for label, _ in EPS) + " |", "|---|---:|---:|---:|---:|"]
     for m in models:
         subset = [r for r in rows if r.get("model_name") == m]
-        cells = [fmt(subset, ep, "latency_p50_ms") + "/" + fmt(subset, ep, "latency_p95_ms") for _, ep in EPS]
+        cells = [cell(subset, ep) for _, ep in EPS]
         lines.append(f"| {os.path.basename(m)} | " + " | ".join(cells) + " |")
 
     lines += ["", "## Accuracy / Notes", "", "See `results.csv` for max_abs_err, cosine, Top-1/mAP delta, memory and run metadata."]

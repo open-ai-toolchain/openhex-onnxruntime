@@ -14,7 +14,7 @@ need() {
 
 for tool in git cmake ninja python3 adb; do need "$tool"; done
 
-for var in ANDROID_NDK HEXAGON_SDK_ROOT ORT_ROOT; do
+for var in ANDROID_NDK HEXAGON_SDK_ROOT QNN_SDK_ROOT ORT_ROOT; do
   val="${!var:-}"
   if [ -n "$val" ] && [ -d "$val" ]; then
     printf "OK   %-18s %s\n" "$var" "$val"

@@ -4,18 +4,21 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LOCK="$ROOT/scripts/models/models.lock.json"
 OUT="$ROOT/models"
+WITH_FALLBACK=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --lock) LOCK="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
+    --with-fallback) WITH_FALLBACK=1; shift ;;
     *) echo "Unknown arg: $1"; exit 2 ;;
   esac
 done
 mkdir -p "$OUT"
 
-python3 - "$LOCK" "$OUT" <<'PY'
+python3 - "$LOCK" "$OUT" "$WITH_FALLBACK" <<'PY'
 import sys, json, hashlib, os, urllib.request
 lock_path, out = sys.argv[1], sys.argv[2]
+with_fallback = len(sys.argv) > 3 and sys.argv[3] == "1"
 with open(lock_path) as f:
     spec = json.load(f)
 
@@ -27,7 +30,7 @@ def sha256(p):
     return h.hexdigest()
 
 entries = list(spec['models'])
-if '--with-fallback' in sys.argv:
+if with_fallback:
     entries.append(spec['fallback'])
 
 for m in entries:

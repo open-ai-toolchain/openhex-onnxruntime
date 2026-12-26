@@ -7,6 +7,7 @@
 #include "openhex_ep/utils/logging.h"
 
 #if defined(OPENHEX_WITH_ORT_INTERNAL)
+#include "onnxruntime/core/graph/constants.h"
 #include "onnxruntime/core/graph/graph_viewer.h"
 #include "onnxruntime/core/framework/compute_capability.h"
 #include "onnxruntime/core/framework/node_index_info.h"
@@ -61,7 +62,7 @@ std::string TrimDomain(const std::string& domain) { return domain.empty() ? "ai.
 }  // namespace
 
 OpenHexExecutionProvider::OpenHexExecutionProvider(const SessionOptions& options)
-    : onnxruntime::IExecutionProvider("OpenHex"), ctx_(options) {}
+    : onnxruntime::IExecutionProvider(onnxruntime::kOpenHexExecutionProvider), ctx_(options) {}
 
 std::vector<std::unique_ptr<onnxruntime::ComputeCapability>>
 OpenHexExecutionProvider::GetCapability(const onnxruntime::GraphViewer& graph_viewer,
@@ -110,7 +111,8 @@ onnxruntime::common::Status OpenHexExecutionProvider::Compile(
     // v0.1 stub compute function: real HTP kernel dispatch is implemented in T-010.
     auto state = std::make_shared<std::vector<ExecutionPlan>>(std::move(plans));
     node_compute_funcs.push_back(onnxruntime::NodeComputeInfo{
-        [state](onnxruntime::Stream*, onnxruntime::OpKernelContext*) -> onnxruntime::common::Status {
+        nullptr,
+        [state](onnxruntime::FunctionState, const OrtApi*, OrtKernelContext*) -> onnxruntime::common::Status {
           OPENHEX_LOG_INFO("OpenHex fused node executed (" + std::to_string(state->size()) +
                            " subgraphs; HTP kernel dispatch pending T-010)");
           return onnxruntime::common::Status::OK();

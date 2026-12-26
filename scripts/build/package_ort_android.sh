@@ -41,6 +41,15 @@ if [[ -f "$HEXAGON_SDK_ROOT/ipc/fastrpc/remote/ship/android_aarch64/libcdsprpc.s
   cp -f "$HEXAGON_SDK_ROOT/ipc/fastrpc/remote/ship/android_aarch64/libcdsprpc.so" "$OUT/hexagon/libcdsprpc.so"
 fi
 
+if [[ "$MODE" == "openhex" ]]; then
+  HTP_LIB="${OPENHEX_HTP_LIB:-$ROOT/build/htp/libopenhex-htp-v73.so}"
+  if [[ ! -f "$HTP_LIB" ]]; then
+    "$ROOT/scripts/build/build_htp_dsp.sh"
+  fi
+  mkdir -p "$OUT/htp"
+  cp -f "$HTP_LIB" "$OUT/htp/libopenhex-htp-v73.so"
+fi
+
 if [[ "$MODE" == "qnn" ]]; then
   : "${QNN_SDK_ROOT:?QAIRT SDK not configured}"
   mkdir -p "$OUT/qnn/lib" "$OUT/qnn/skel"
@@ -76,6 +85,7 @@ cat > "$OUT/README.md" <<EOF
 - \`bin/openhex_run\`, \`bin/openhex_bench\` — command-line runners
 - \`configs/\` — model configs; \`scripts/\` — host eval scripts
 $([[ "$MODE" == "qnn" ]] && echo '- `qnn/lib/`, `qnn/skel/` — QAIRT runtime libraries and HTP v73 skel (push to device; set LD_LIBRARY_PATH/ADSP_LIBRARY_PATH)')
+$([[ "$MODE" == "openhex" ]] && echo '- `htp/libopenhex-htp-v73.so` — direct-HTP FastRPC DSP library; push to `/data/local/tmp/openhex/ort-openhex/htp/`')
 EOF
 echo "Packaged $MODE -> $OUT"
 ls -lh "$OUT/lib" "$OUT/bin" 2>/dev/null || true

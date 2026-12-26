@@ -35,32 +35,36 @@ Planned integration modes:
 - **In-tree ORT build (primary for v0.1 package)**: add `onnxruntime/core/providers/openhex/` and build ORT with `-Donnxruntime_USE_OPENHEX=ON`.
 - **Standalone dev build (this repo skeleton)**: build EP/library/runner against an existing ORT + Hexagon SDK for fast iteration.
 
-## 4. Runtime Components
+## 4. Runtime Components (implemented in v0.1)
 
 ```
 ORT Session
   -> OpenHexExecutionProvider (GetCapability / Compile / Run)
-      -> Graph Partitioner / Plan Builder
-      -> Kernel Registry (op -> Hexagon kernel implementation)
-      -> Hexagon Runtime
-          -> Device/Context (FastRPC/HTP init)
-          -> Buffer Manager (DMA-aligned alloc/map/reuse)
-          -> Queue/Submit/Wait (H2D/compute/D2H timeline)
-          -> Profiler/Logger
+      -> Static planner (HtpGraphPlan) + dynamic template planner (HtpGraphTemplate)
+      -> HtpSession (host FastRPC driver, src/openhex_ep/htp/htp_driver.cc)
+          -> unsigned PD enable + DSP search path (cdsp domain 3)
+          -> one shared rpcmem arena (binary layout: 4 KiB descriptor page + tensors)
+          -> fastrpc_mmap + HAP_mmap (DSP write-back cached)
+          -> descriptor RPC per node (openhex_htp_execute)
+      -> libopenhex-htp-v73.so (DSP side, htp/main.c; scalar + compiler-auto-vectorized HVX FP32 kernels)
+          -> Copy, Add/Sub/Mul/Div (NCHW + broadcast), Relu/Clip/Sigmoid/Tanh/Softmax,
+             Conv2D (groups=1 + depthwise), MaxPool/AveragePool/GlobalAveragePool,
+             MatMul/Gemm, BatchNormalization, Concat
+  -> Unsupported nodes / subgraphs remain on ORT CPU EP
 ```
 
 ### Key responsibilities
-- **GetCapability**: claim supported nodes; unsupported nodes fall back to CPU.
-- **Compile**: build per-fused-subgraph execution plan and pre-allocate buffers.
-- **Run**: bind ORT tensors, copy/alias inputs, submit HTP work, wait, copy/alias outputs.
-- **Profiling**: record init/load/compile/H2D/compute/D2H/dispatch.
+- **GetCapability**: claim statically-shaped supported nodes, or dynamically-shaped nodes for ops whose shapes can be inferred at runtime; unsupported nodes fall back to CPU. OpenHex is registered as a CPU-memory-based EP in ORT (`ProviderIsCpuBased`) so no Memcpy nodes are inserted; the provider copies to/from the rpcmem arena.
+- **Compile**: for static graphs build a self-contained per-partition plan (weights loaded once at first run); for dynamic graphs (e.g. SSD-MobileNetV1) build a shape-independent template and materialize the concrete plan on first `Run` from actual runtime input shapes.
+- **Run**: copy runtime inputs into the arena, issue one FastRPC `execute` per node with a descriptor, copy graph outputs back to ORT CPU tensors.
+- **Cache coherence**: DSP maps the arena write-back cached; descriptor and runtime-input ranges are invalidated before use; each node output range is cleaned after execution; initial weights get one full-arena sync. This keeps large weight sets cached on HTP while staying coherent with host uncached rpcmem writes/reads.
+- **Profiling**: existing load/run timings are reported by the runner; per-op profiling hooks remain in `runtime/profiler.*`.
 
 ## 5. Memory & Layout
 
-- Prefer DMA-aligned buffers and reuse across runs.
-- Explicit tensor layout handling (NCHW/NHWC) per op; avoid unnecessary transposes.
-- Pre-allocate persistent weights/activations where possible.
-- v0.1: correctness first; zero-copy paths added when safe.
+- One shared rpcmem arena per session; 64-byte aligned tensor blocks; weights/activations allocated once per partition.
+- NCHW float32 tensors left-padded to 4D descriptors; generic fallback broadcast for binary elementwise ops.
+- v0.1: correctness first; FP32 HTP kernels are scalar/auto-vectorized HVX (no hand-tuned HVX/HMX, no FP16/QDQ path), so column C is functional not performance-competitive with QNN HTP.
 
 ## 6. Future Design (Reserved, NOT implemented in v0.1)
 

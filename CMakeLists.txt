@@ -52,6 +52,7 @@ add_library(openhex_ep STATIC
 )
 target_include_directories(openhex_ep PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/htp"
 )
 if(ONNXRUNTIME_INCLUDE_DIR)
   target_include_directories(openhex_ep PUBLIC "${ONNXRUNTIME_INCLUDE_DIR}")

@@ -2,8 +2,10 @@
 """Generate artifacts/device_v01 results.csv + summary.md from device runs."""
 import csv
 import json
+import math
 import os
 import shutil
+import struct
 import subprocess
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -44,6 +46,25 @@ def base_row(name, model_file, shape, dtype):
     row.update({"model_name": name, "model_source_url": m["source_url"], "model_sha256": m.get("sha256", ""),
                 "model_task": m["task"], "input_shape": "x".join(map(str, shape)), "input_dtype": dtype})
     return row
+
+
+def compare_float_bins(ref_path, cand_path):
+    with open(ref_path, "rb") as f:
+        rb = f.read()
+    with open(cand_path, "rb") as f:
+        cb = f.read()
+    n = len(rb) // 4
+    ref = struct.unpack(f"<{n}f", rb[: n * 4])
+    cand = struct.unpack(f"<{n}f", cb[: n * 4])
+    if len(ref) != len(cand):
+        return None
+    max_abs = max(abs(x - y) for x, y in zip(ref, cand))
+    mean_abs = sum(abs(x - y) for x, y in zip(ref, cand)) / len(ref)
+    dot = sum(x * y for x, y in zip(ref, cand))
+    na = math.sqrt(sum(x * x for x in ref))
+    nb = math.sqrt(sum(y * y for y in cand))
+    cos = dot / (na * nb) if na > 0 and nb > 0 else 0.0
+    return {"numel": len(cand), "max_abs_err": max_abs, "mean_abs_err": mean_abs, "cosine": cos}
 
 
 def main():
@@ -121,13 +142,44 @@ def main():
             })
         rows.append(row)
 
-        # C: OpenHex ORT (stub pending T-010)
+        # C: OpenHex ORT (direct HTP FastRPC kernels, no QNN)
+        c_path = os.path.join(RES, f"c_{name}.json")
         row = base_row(name, CONFIGS[name][0], shape, dtype)
-        row.update({
-            "precision_mode": "N/A", "ep_name": "openhex", "golden_backend": "cpu", "correctness_pass": "N/A",
-            "notes": "C=N/A: OpenHexExecutionProvider linked (T-005/T-006) but HTP kernels pending T-010; "
-                     "device run --ep openhex fell back to CPU EP, not a valid OpenHex result",
-        })
+        if os.path.exists(c_path):
+            c = json.load(open(c_path))
+            cn = ACC[name].get("C")
+            c_bin = os.path.join(RES, f"c_{name}.bin")
+            d_bin = os.path.join(RES, f"d_{name}.bin")
+            if os.path.exists(c_bin) and os.path.exists(d_bin):
+                computed = compare_float_bins(d_bin, c_bin)
+                if computed:
+                    cn = computed
+            notes = variant + "C=OpenHex ORT direct HTP FP32 kernels (no QNN, libopenhex-htp-v73.so)"
+            if name == "ssd_mobilenetv1":
+                notes += "; 110/249 nodes in 4 HTP partitions (86/15/8/1), rest CPU fallback (Loop/NMS/Cast/shape ops); first output matches D"
+            else:
+                notes += "; full optimized graph in one HTP partition"
+            notes += f"; reduced iterations (warmup {c['warmup_runs']}/runs {c['measured_runs']}) due FP32 software kernel latency"
+            row.update({
+                "precision_mode": "FP32 (HTP)", "ep_name": "openhex",
+                "session_options": "ADSP_LIBRARY_PATH=.../htp; OpenHex direct FastRPC/HTP (no QNN)",
+                "warmup_runs": c["warmup_runs"], "measured_runs": c["measured_runs"],
+                "load_ms_first": c["load_ms"],
+                "latency_p50_ms": c["latency_p50_ms"], "latency_p90_ms": c["latency_p90_ms"],
+                "latency_p95_ms": c["latency_p95_ms"], "latency_p99_ms": c["latency_p99_ms"],
+                "latency_mean_ms": c["latency_mean_ms"], "throughput_fps": c["throughput_fps"],
+                "max_abs_err": (cn or {}).get("max_abs_err", ""),
+                "mean_abs_err": (cn or {}).get("mean_abs_err", ""),
+                "cosine": (cn or {}).get("cosine", ""),
+                "golden_backend": "cpu",
+                "correctness_pass": "pass (cos>=0.9999)" if (cn or {}).get("cosine", 0) >= 0.9999 else "review",
+                "notes": notes,
+            })
+        else:
+            row.update({
+                "precision_mode": "N/A", "ep_name": "openhex", "golden_backend": "cpu", "correctness_pass": "N/A",
+                "notes": "C=N/A: no device run result for OpenHex EP",
+            })
         rows.append(row)
 
     out = os.path.join(ART, "results.csv")
@@ -151,8 +203,6 @@ def main():
             if pget(name, ep, "latency_p50_ms") is None:
                 mean = pget(name, ep, "latency_mean_ms")
                 return "N/A" if mean is None else f"mean {mean:.3f} ({pget(name, ep, 'throughput_fps'):.0f} fps)"
-        if ep == "openhex":
-            return "N/A (T-010 pending)"
         v = [pget(name, ep, k) for k in ("latency_p50_ms", "latency_p95_ms", "latency_p99_ms", "latency_mean_ms")]
         if v[0] is None:
             return "N/A"
@@ -162,23 +212,30 @@ def main():
         "# OpenHex v0.1 — SM8550 Device Report (device_v01)", "",
         "Device: **Xiaomi 13 (2211133C / fuxi)**, **Snapdragon 8 Gen 2 (SM8550)**, HTP v73, Android 16 (SDK 36), arm64-v8a  ",
         f"Runtime: ORT v1.20.1 (OpenHex commit `{COMMIT}`), QAIRT/QNN SDK 2.53.0.261127, Hexagon SDK 6.7.0.0, Android NDK r27c  ",
-        "Policy: warmup 20 / measured runs 200 (A uses qairt-throughput-net-run duration 2s); precision A/B = HTP FP16 default, D = CPU FP32 golden  ",
+        "Policy: A uses qairt-throughput-net-run duration 2s; B/D warmup 20 / measured runs 200; C warmup 2 / runs 10 (ResNet50-v2 warmup 1 / runs 5) due unoptimized FP32 HTP software kernels; precision A/B = HTP FP16 default, C = HTP FP32, D = CPU FP32 golden  ",
         "Models: MobileNetV2/ResNet50-v2 ran as static batch=1 copies (original ONNX has dynamic batch); SSD-MobileNetV1 input is NHWC uint8.", "",
         "## Latency (ms, p50 / p95 / p99 / mean) and throughput", "",
         "| Model | A. QNN native | B. ORT+QNN EP | C. OpenHex ORT | D. ORT CPU FP32 |", "|---|---|---|---|---|",
     ]
     for name in MODELS:
-        lines.append(f"| {name} | {cell(name, 'a-qnn-native')} | {cell(name, 'qnn')} | N/A | {cell(name, 'cpu')} |")
+        lines.append(f"| {name} | {cell(name, 'a-qnn-native')} | {cell(name, 'qnn')} | {cell(name, 'openhex')} | {cell(name, 'cpu')} |")
     lines += ["", "## Accuracy vs D (ORT CPU FP32 golden)", "",
-              "| Model | A max_abs / cosine | B max_abs / cosine | D max_abs / cosine |", "|---|---|---|---|"]
+              "| Model | A max_abs / cosine | B max_abs / cosine | C max_abs / cosine | D max_abs / cosine |", "|---|---|---|---|---|"]
     for name in MODELS:
         def ac(x):
             return "N/A" if not x or "max_abs_err" not in x else f"{x['max_abs_err']:.3e} / {x['cosine']:.7f}"
-        lines.append(f"| {name} | {ac(ACC[name].get('A', {}))} | {ac(ACC[name].get('B', {}))} | {ac(ACC[name].get('D', {}))} |")
+        c_acc = ACC[name].get("C", {})
+        c_bin = os.path.join(RES, f"c_{name}.bin")
+        d_bin = os.path.join(RES, f"d_{name}.bin")
+        if os.path.exists(c_bin) and os.path.exists(d_bin):
+            computed = compare_float_bins(d_bin, c_bin)
+            if computed:
+                c_acc = computed
+        lines.append(f"| {name} | {ac(ACC[name].get('A', {}))} | {ac(ACC[name].get('B', {}))} | {ac(c_acc)} | {ac(ACC[name].get('D', {}))} |")
     lines += ["", "## Notes / blockers", "",
         "- **A (QNN native)**: QAIRT converter + qairt-net-run/qairt-throughput-net-run on HTP v73 works for MNIST, MobileNetV2, SqueezeNet, ResNet50-v2 (cosine >= 0.999935). `qairt-throughput-net-run` only reports min/mean/max latency, so A p50/p95/p99 are N/A. **SSD-MobileNetV1 is blocked** (`onnx_loop` unsupported by QAIRT converter); Tiny-YOLOv3 fallback also contains Loop/NMS.",
         "- **B (ORT+QNN EP)**: QNNExecutionProvider works on device with `backend_path=libQnnHtp.so`, `soc_model=43` (SM8550). Do NOT ship Hexagon SDK stub `libcdsprpc.so` in `LD_LIBRARY_PATH` (it shadows `/vendor/lib64/libcdsprpc.so` and breaks HTP unsigned PD creation). Static batch=1 needed for MobileNetV2/ResNet50 (QNN EP rejects dynamic shapes: \"GetTensorInfo Cannot get shape\"). SSD-MobileNetV1: QNN EP supports only 45/249 nodes (3 partitions), rest CPU fallback (Loop/NMS).",
-        "- **C (OpenHex ORT)**: `OpenHexExecutionProvider` is linked into `libonnxruntime.so` and registered, but real HTP kernels are **not implemented yet (T-010)**. Running `--ep openhex` on device currently falls back to CPU EP; C column is marked N/A and must not be reported as NPU performance.",
+        "- **C (OpenHex ORT)**: `OpenHexExecutionProvider` runs custom direct-HTP FastRPC kernels (no QNN dependency, no QNN headers/libs in OpenHex). Kernels are FP32 on HTP with shared rpcmem arena, DSP write-back cached mapping + targeted cache maintenance, and compiler auto-vectorized HVX inner loops (conv/binary/pool/etc). MNIST, MobileNetV2, SqueezeNet, ResNet50-v2 run their full optimized graph in one HTP partition; SSD-MobileNetV1 runs 110/249 nodes in 4 partitions (86/15/8/1) with CPU fallback for Loop/NMS/Cast/shape ops (first output matches D exactly). **Performance caveat**: C latency is far slower than QNN HTP because kernels are scalar/auto-vectorized FP32 reference kernels (not hand-tuned HVX/HMX or FP16); C used reduced iterations (warmup 2/runs 10; ResNet50 warmup 1/runs 5) and is reported as measured, not as an apples-to-apples optimized-NPU comparison. Accuracy matches D within <=1.2e-5 max_abs and cosine >= 0.9999999999.",
         "- **D (ORT CPU FP32)**: all 5 locked models executed on device and match host CPU FP32 golden (cosine 1.0, max_abs <= 5e-6 for float inputs; SSD first output exact match). SSD accuracy here compares only the first output tensor (detection_boxes) because the runner dumps only output 0; mAP evaluation is not implemented in v0.1.",
         "- Model variants: MobileNetV2/ResNet50 static batch=1 copies at `artifacts/static_models/`; original hashes remain in `scripts/models/models.lock.json`.",
     ]

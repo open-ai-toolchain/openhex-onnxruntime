@@ -1,0 +1,909 @@
+#include "openhex_ep/htp/ort_htp_plan.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "core/graph/graph.h"
+#include "core/graph/graph_viewer.h"
+#include "core/graph/node_arg.h"
+#include "onnx/onnx_pb.h"
+
+namespace openhex {
+namespace {
+
+using NodeArg = onnxruntime::NodeArg;
+using Node = onnxruntime::Node;
+using GraphViewer = onnxruntime::GraphViewer;
+using ONNX_NAMESPACE::AttributeProto;
+using ONNX_NAMESPACE::TensorProto;
+
+using Shape4 = std::array<int64_t, OPENHEX_HTP_MAX_DIMS>;
+
+bool IsSupportedFloatOp(const std::string& op) {
+  static const char* kOps[] = {
+      "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Dropout", "Identity",
+      "Conv", "Add", "Sub", "Mul", "Div", "Relu", "Clip", "Sigmoid", "Tanh",
+      "Softmax", "MaxPool", "AveragePool", "GlobalAveragePool", "MatMul", "Gemm",
+      "BatchNormalization", "Concat"};
+  for (const char* s : kOps) {
+    if (op == s) return true;
+  }
+  return false;
+}
+
+bool GetShapeInfo(const NodeArg* arg, std::vector<int64_t>& dims, int& elem_type) {
+  if (!arg || !arg->Exists()) return false;
+  const auto* tp = arg->TypeAsProto();
+  if (!tp || !tp->has_tensor_type()) return false;
+  elem_type = tp->tensor_type().elem_type();
+  const auto* shape = arg->Shape();
+  if (!shape) return false;
+  dims.clear();
+  for (const auto& d : shape->dim()) {
+    if (!d.has_dim_value() || d.dim_value() <= 0) return false;
+    dims.push_back(d.dim_value());
+  }
+  return true;
+}
+
+bool IsFloatRank(const NodeArg* arg, int lo, int hi) {
+  std::vector<int64_t> dims;
+  int et = 0;
+  if (!GetShapeInfo(arg, dims, et)) return false;
+  if (et != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) return false;
+  return static_cast<int>(dims.size()) >= lo && static_cast<int>(dims.size()) <= hi;
+}
+
+bool IsInt64(const NodeArg* arg) {
+  if (!arg || !arg->Exists()) return false;
+  const auto* tp = arg->TypeAsProto();
+  return tp && tp->has_tensor_type() &&
+         tp->tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto_DataType_INT64;
+}
+
+bool PoolAttrsSupported(const Node& node, bool is_avg) {
+  auto it = node.GetAttributes().find("kernel_shape");
+  if (it == node.GetAttributes().end() || it->second.ints_size() != 2) return false;
+  it = node.GetAttributes().find("strides");
+  if (it != node.GetAttributes().end() && it->second.ints_size() != 2) return false;
+  it = node.GetAttributes().find("pads");
+  if (it != node.GetAttributes().end() && it->second.ints_size() != 4) return false;
+  it = node.GetAttributes().find("ceil_mode");
+  if (it != node.GetAttributes().end() && it->second.i() != 0) return false;
+  it = node.GetAttributes().find("auto_pad");
+  if (it != node.GetAttributes().end() && !it->second.s().empty() &&
+      it->second.s() != "NOTSET") return false;
+  if (is_avg) {
+    it = node.GetAttributes().find("count_include_pad");
+    if (it != node.GetAttributes().end() && it->second.i() != 0) return false;
+  }
+  return true;
+}
+
+Shape4 Pad4(const std::vector<int64_t>& dims) {
+  Shape4 out{1, 1, 1, 1};
+  if (dims.size() > OPENHEX_HTP_MAX_DIMS) return out;
+  size_t off = OPENHEX_HTP_MAX_DIMS - dims.size();
+  for (size_t i = 0; i < dims.size(); ++i) out[off + i] = dims[i];
+  return out;
+}
+
+void SetDims(int64_t* dst, const Shape4& src) {
+  for (int i = 0; i < OPENHEX_HTP_MAX_DIMS; ++i) dst[i] = src[i];
+}
+
+bool LoadInitializer(const TensorProto& tp, int elem_type, HtpTensorPlan& t) {
+  t.orig_shape.assign(tp.dims().begin(), tp.dims().end());
+  t.shape4 = Pad4(t.orig_shape);
+  t.numel = 1;
+  for (int64_t d : t.orig_shape) t.numel *= static_cast<size_t>(d);
+  if (t.orig_shape.empty()) t.numel = 1;
+  t.is_float = (elem_type == ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+  t.is_int64 = (elem_type == ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  if (t.is_float) {
+    t.init_data.resize(t.numel * sizeof(float));
+    if (tp.raw_data().size() == t.numel * sizeof(float)) {
+      std::memcpy(t.init_data.data(), tp.raw_data().data(), t.init_data.size());
+    } else if (static_cast<size_t>(tp.float_data_size()) == t.numel) {
+      for (size_t i = 0; i < t.numel; ++i) {
+        float v = tp.float_data(static_cast<int>(i));
+        std::memcpy(t.init_data.data() + i * sizeof(float), &v, sizeof(float));
+      }
+    } else {
+      return false;
+    }
+  } else if (t.is_int64) {
+    t.init_data.resize(t.numel * sizeof(int64_t));
+    if (tp.raw_data().size() == t.numel * sizeof(int64_t)) {
+      std::memcpy(t.init_data.data(), tp.raw_data().data(), t.init_data.size());
+    } else if (static_cast<size_t>(tp.int64_data_size()) == t.numel) {
+      for (size_t i = 0; i < t.numel; ++i) {
+        int64_t v = tp.int64_data(static_cast<int>(i));
+        std::memcpy(t.init_data.data() + i * sizeof(int64_t), &v, sizeof(int64_t));
+      }
+    } else {
+      return false;
+    }
+  } else {
+    return false;
+  }
+  return true;
+}
+
+HtpTensorPlan* EnsureTensor(HtpGraphPlan& plan, const GraphViewer& graph, const std::string& name) {
+  auto it = plan.tensors.find(name);
+  if (it != plan.tensors.end()) return &it->second;
+  HtpTensorPlan t;
+  const TensorProto* init = graph.GetConstantInitializer(name, true);
+  if (init) {
+    int et = init->data_type();
+    if (!LoadInitializer(*init, et, t)) return nullptr;
+    t.is_initializer = true;
+  } else {
+    const NodeArg* arg = graph.GetNodeArg(name);
+    int et = 0;
+    if (!GetShapeInfo(arg, t.orig_shape, et)) return nullptr;
+    t.shape4 = Pad4(t.orig_shape);
+    t.numel = 1;
+    for (int64_t d : t.orig_shape) t.numel *= static_cast<size_t>(d);
+    if (t.orig_shape.empty()) t.numel = 1;
+    t.is_float = (et == ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    t.is_int64 = (et == ONNX_NAMESPACE::TensorProto_DataType_INT64);
+  }
+  auto res = plan.tensors.emplace(name, std::move(t));
+  return &res.first->second;
+}
+
+const AttributeProto* FindAttr(const Node& node, const char* name) {
+  const auto& attrs = node.GetAttributes();
+  auto it = attrs.find(name);
+  return it == attrs.end() ? nullptr : &it->second;
+}
+
+int64_t AttrInt(const Node& node, const char* name, int64_t def) {
+  const auto* a = FindAttr(node, name);
+  return a ? static_cast<int64_t>(a->i()) : def;
+}
+
+float AttrFloat(const Node& node, const char* name, float def) {
+  const auto* a = FindAttr(node, name);
+  return a ? a->f() : def;
+}
+
+std::vector<int64_t> AttrInts(const Node& node, const char* name, const std::vector<int64_t>& def) {
+  const auto* a = FindAttr(node, name);
+  if (!a) return def;
+  return std::vector<int64_t>(a->ints().begin(), a->ints().end());
+}
+
+std::string AttrString(const Node& node, const char* name, const std::string& def) {
+  const auto* a = FindAttr(node, name);
+  return a ? a->s() : def;
+}
+
+bool GetScalarFloatInitializer(HtpGraphPlan& plan, const GraphViewer& graph, const std::string& name,
+                               float* out) {
+  auto it = plan.tensors.find(name);
+  HtpTensorPlan* t = nullptr;
+  if (it != plan.tensors.end()) t = &it->second;
+  else t = EnsureTensor(plan, graph, name);
+  if (!t || !t->is_float || t->numel != 1 || t->init_data.size() < sizeof(float)) return false;
+  std::memcpy(out, t->init_data.data(), sizeof(float));
+  return true;
+}
+
+}  // namespace
+
+bool IsOrtHtpNodeSupported(const Node& node) {
+  const auto& op = node.OpType();
+  if (!IsSupportedFloatOp(op)) return false;
+  if (!node.Domain().empty() && node.Domain() != "ai.onnx") return false;
+
+  // Every supported kernel produces exactly one float output.
+  int real_outputs = 0;
+  for (const auto* out : node.OutputDefs()) {
+    if (out && out->Exists()) ++real_outputs;
+  }
+  if (real_outputs != 1 || node.OutputDefs().empty()) return false;
+  if (!IsFloatRank(node.OutputDefs()[0], 0, OPENHEX_HTP_MAX_DIMS)) return false;
+
+  const auto& ins = node.InputDefs();
+  auto in = [&](size_t i) -> const NodeArg* {
+    return i < ins.size() ? ins[i] : nullptr;
+  };
+
+  if (op == "Reshape" || op == "Flatten" || op == "Squeeze" || op == "Unsqueeze") {
+    if (!IsFloatRank(in(0), 0, OPENHEX_HTP_MAX_DIMS)) return false;
+    if (op == "Reshape" && !IsInt64(in(1))) return false;
+    return true;
+  }
+  if (op == "Dropout" || op == "Identity") {
+    return IsFloatRank(in(0), 0, OPENHEX_HTP_MAX_DIMS);
+  }
+  if (op == "Relu" || op == "Sigmoid" || op == "Tanh" || op == "Softmax") {
+    return IsFloatRank(in(0), 0, OPENHEX_HTP_MAX_DIMS);
+  }
+  if (op == "Clip") {
+    if (!IsFloatRank(in(0), 0, OPENHEX_HTP_MAX_DIMS)) return false;
+    if (in(1) && in(1)->Exists() && !IsFloatRank(in(1), 0, OPENHEX_HTP_MAX_DIMS)) return false;
+    if (in(2) && in(2)->Exists() && !IsFloatRank(in(2), 0, OPENHEX_HTP_MAX_DIMS)) return false;
+    return true;
+  }
+  if (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") {
+    return IsFloatRank(in(0), 0, OPENHEX_HTP_MAX_DIMS) &&
+           IsFloatRank(in(1), 0, OPENHEX_HTP_MAX_DIMS);
+  }
+  if (op == "Conv") {
+    if (ins.size() < 2 || ins.size() > 3) return false;
+    if (!IsFloatRank(in(0), 4, 4) || !IsFloatRank(in(1), 4, 4)) return false;
+    if (in(2) && in(2)->Exists() && !IsFloatRank(in(2), 1, 4)) return false;
+    auto it = node.GetAttributes().find("auto_pad");
+    if (it != node.GetAttributes().end() && !it->second.s().empty() &&
+        it->second.s() != "NOTSET" && it->second.s() != "SAME_UPPER" &&
+        it->second.s() != "SAME_LOWER") {
+      return false;
+    }
+    return true;
+  }
+  if (op == "MaxPool" || op == "AveragePool") {
+    return ins.size() >= 1 && IsFloatRank(in(0), 4, 4) &&
+           PoolAttrsSupported(node, op == "AveragePool");
+  }
+  if (op == "GlobalAveragePool") {
+    return IsFloatRank(in(0), 4, 4) && node.OutputDefs().size() >= 1;
+  }
+  if (op == "MatMul") {
+    return ins.size() == 2 && IsFloatRank(in(0), 2, 2) && IsFloatRank(in(1), 2, 2) &&
+           IsFloatRank(node.OutputDefs()[0], 2, 2);
+  }
+  if (op == "Gemm") {
+    if (ins.size() < 2 || ins.size() > 3) return false;
+    if (!IsFloatRank(in(0), 2, 2) || !IsFloatRank(in(1), 2, 2)) return false;
+    if (in(2) && in(2)->Exists() && !IsFloatRank(in(2), 1, 2)) return false;
+    if (AttrInt(node, "transA", 0) != 0) return false;
+    return true;
+  }
+  if (op == "BatchNormalization") {
+    if (ins.size() < 5) return false;
+    if (!IsFloatRank(in(0), 4, 4)) return false;
+    for (size_t i = 1; i < 5; ++i) {
+      if (!IsFloatRank(in(i), 1, 1)) return false;
+    }
+    return true;
+  }
+  if (op == "Concat") {
+    if (ins.size() != 2) return false;
+    if (!IsFloatRank(in(0), 4, 4) || !IsFloatRank(in(1), 4, 4)) return false;
+    int64_t axis = AttrInt(node, "axis", 0);
+    return axis >= 0 && axis < 4;
+  }
+  return false;
+}
+
+std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const Node& fused_node) {
+  auto plan = std::make_shared<HtpGraphPlan>();
+
+  for (auto idx : graph.GetNodesInTopologicalOrder()) {
+    const Node* node = graph.GetNode(idx);
+    if (!node) continue;
+    if (!IsSupportedFloatOp(node->OpType())) {
+      std::fprintf(stderr, "[openhex][htp] plan: unsupported node %s (%s)\n",
+                   node->Name().c_str(), node->OpType().c_str());
+      return nullptr;
+    }
+    if (node->OutputDefs().empty()) return nullptr;
+    std::vector<int64_t> out_orig;
+    int out_et = 0;
+    if (!GetShapeInfo(node->OutputDefs()[0], out_orig, out_et) ||
+        out_et != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
+      std::fprintf(stderr, "[openhex][htp] plan: non-float/static output for %s\n", node->Name().c_str());
+      return nullptr;
+    }
+    const auto& op = node->OpType();
+    const auto& ins = node->InputDefs();
+    const auto& outs = node->OutputDefs();
+    auto input_name = [&](size_t i) -> std::string {
+      if (i >= ins.size() || !ins[i] || !ins[i]->Exists()) return "";
+      return ins[i]->Name();
+    };
+    auto ensure_input = [&](size_t i) -> HtpTensorPlan* {
+      std::string n = input_name(i);
+      if (n.empty()) return nullptr;
+      return EnsureTensor(*plan, graph, n);
+    };
+    std::string out_name = outs[0]->Name();
+    if (!EnsureTensor(*plan, graph, out_name)) return nullptr;
+
+    HtpNodePlan np;
+    np.op_type = op;
+    np.name = node->Name();
+    np.out_name = out_name;
+    openhex_htp_desc_t& d = np.desc;
+    std::memset(&d, 0, sizeof(d));
+    d.ndim = OPENHEX_HTP_MAX_DIMS;
+    SetDims(d.odims, Pad4(out_orig));
+
+    auto ptr = [&](int slot, const std::string& name) { np.ptr_names[slot] = name; };
+    HtpTensorPlan* in0 = ensure_input(0);
+
+    if (op == "Reshape" || op == "Flatten" || op == "Squeeze" || op == "Unsqueeze" ||
+        op == "Dropout" || op == "Identity") {
+      if (!in0 || !in0->is_float) return nullptr;
+      d.op = OPENHEX_HTP_OP_COPY_F32;
+      SetDims(d.idims, in0->shape4);
+      ptr(0, input_name(0));
+      ptr(1, out_name);
+    } else if (op == "Relu") {
+      d.op = OPENHEX_HTP_OP_RELU_F32;
+      SetDims(d.idims, in0->shape4);
+      ptr(0, input_name(0));
+      ptr(1, out_name);
+    } else if (op == "Sigmoid") {
+      d.op = OPENHEX_HTP_OP_SIGMOID_F32;
+      SetDims(d.idims, in0->shape4);
+      ptr(0, input_name(0));
+      ptr(1, out_name);
+    } else if (op == "Tanh") {
+      d.op = OPENHEX_HTP_OP_TANH_F32;
+      SetDims(d.idims, in0->shape4);
+      ptr(0, input_name(0));
+      ptr(1, out_name);
+    } else if (op == "Softmax") {
+      d.op = OPENHEX_HTP_OP_SOFTMAX_F32;
+      SetDims(d.idims, in0->shape4);
+      // Normalize axis to the left-padded 4D layout (e.g. -1 -> 3).
+      int64_t rank = static_cast<int64_t>(in0->orig_shape.size());
+      int64_t axis = AttrInt(*node, "axis", -1);
+      if (axis < 0) axis += rank;
+      if (rank <= 0 || axis < 0 || axis >= rank) return nullptr;
+      d.attrs[0] = axis + (OPENHEX_HTP_MAX_DIMS - rank);
+      ptr(0, input_name(0));
+      ptr(1, out_name);
+    } else if (op == "Clip") {
+      d.op = OPENHEX_HTP_OP_CLIP_F32;
+      SetDims(d.idims, in0->shape4);
+      float lo = -std::numeric_limits<float>::max();
+      float hi = std::numeric_limits<float>::max();
+      const auto* amin = FindAttr(*node, "min");
+      const auto* amax = FindAttr(*node, "max");
+      if (amin) lo = amin->f();
+      if (amax) hi = amax->f();
+      if (ins.size() > 1 && ins[1] && ins[1]->Exists()) {
+        float v = 0.0f;
+        if (!GetScalarFloatInitializer(*plan, graph, ins[1]->Name(), &v)) return nullptr;
+        lo = v;
+      }
+      if (ins.size() > 2 && ins[2] && ins[2]->Exists()) {
+        float v = 0.0f;
+        if (!GetScalarFloatInitializer(*plan, graph, ins[2]->Name(), &v)) return nullptr;
+        hi = v;
+      }
+      d.fattr[0] = lo;
+      d.fattr[1] = hi;
+      ptr(0, input_name(0));
+      ptr(1, out_name);
+    } else if (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") {
+      HtpTensorPlan* in1 = ensure_input(1);
+      if (!in0 || !in1 || !in0->is_float || !in1->is_float) return nullptr;
+      d.op = (op == "Add")   ? OPENHEX_HTP_OP_ADD_F32
+             : (op == "Sub") ? OPENHEX_HTP_OP_SUB_F32
+             : (op == "Mul") ? OPENHEX_HTP_OP_MUL_F32
+                             : OPENHEX_HTP_OP_DIV_F32;
+      SetDims(d.idims, in0->shape4);
+      SetDims(d.kdims, in1->shape4);
+      ptr(0, input_name(0));
+      ptr(1, input_name(1));
+      ptr(2, out_name);
+    } else if (op == "Conv") {
+      HtpTensorPlan* w = ensure_input(1);
+      if (!in0 || !w || !in0->is_float || !w->is_float) return nullptr;
+      d.op = OPENHEX_HTP_OP_CONV2D_F32;
+      SetDims(d.idims, in0->shape4);
+      SetDims(d.kdims, w->shape4);
+      d.attrs[0] = AttrInt(*node, "group", 1);
+      auto strides = AttrInts(*node, "strides", {1, 1});
+      auto dilations = AttrInts(*node, "dilations", {1, 1});
+      if (strides.size() < 2 || dilations.size() < 2) return nullptr;
+      d.attrs[1] = strides[0];
+      d.attrs[2] = strides[1];
+      d.attrs[7] = dilations[0];
+      d.attrs[8] = dilations[1];
+      auto pads = AttrInts(*node, "pads", {0, 0, 0, 0});
+      if (pads.size() == 4) {
+        d.attrs[3] = pads[0];
+        d.attrs[4] = pads[1];
+        d.attrs[5] = pads[2];
+        d.attrs[6] = pads[3];
+      }
+      std::string auto_pad = AttrString(*node, "auto_pad", "NOTSET");
+      if (auto_pad == "SAME_UPPER" || auto_pad == "SAME_LOWER") {
+        int64_t H = in0->shape4[2], W = in0->shape4[3];
+        int64_t KH = w->shape4[2], KW = w->shape4[3];
+        int64_t OH = d.odims[2], OW = d.odims[3];
+        int64_t total_h = std::max<int64_t>(0, (OH - 1) * d.attrs[1] + (KH - 1) * d.attrs[7] + 1 - H);
+        int64_t total_w = std::max<int64_t>(0, (OW - 1) * d.attrs[2] + (KW - 1) * d.attrs[8] + 1 - W);
+        if (auto_pad == "SAME_UPPER") {
+          d.attrs[3] = total_h / 2;
+          d.attrs[5] = total_h - d.attrs[3];
+          d.attrs[4] = total_w / 2;
+          d.attrs[6] = total_w - d.attrs[4];
+        } else {
+          d.attrs[5] = total_h / 2;
+          d.attrs[3] = total_h - d.attrs[5];
+          d.attrs[6] = total_w / 2;
+          d.attrs[4] = total_w - d.attrs[6];
+        }
+      }
+      ptr(0, input_name(0));
+      ptr(1, input_name(1));
+      if (ins.size() > 2 && ins[2] && ins[2]->Exists()) {
+        if (!EnsureTensor(*plan, graph, ins[2]->Name())) return nullptr;
+        ptr(2, input_name(2));
+      }
+      ptr(3, out_name);
+    } else if (op == "MaxPool" || op == "AveragePool") {
+      d.op = (op == "MaxPool") ? OPENHEX_HTP_OP_MAXPOOL_F32 : OPENHEX_HTP_OP_AVGPOOL_F32;
+      SetDims(d.idims, in0->shape4);
+      auto ks = AttrInts(*node, "kernel_shape", {});
+      auto strides = AttrInts(*node, "strides", {1, 1});
+      auto pads = AttrInts(*node, "pads", {0, 0, 0, 0});
+      if (ks.size() != 2 || strides.size() < 2 || pads.size() != 4) return nullptr;
+      d.attrs[0] = ks[0];
+      d.attrs[1] = ks[1];
+      d.attrs[2] = strides[0];
+      d.attrs[3] = strides[1];
+      d.attrs[4] = pads[0];
+      d.attrs[5] = pads[1];
+      d.attrs[6] = pads[2];
+      d.attrs[7] = pads[3];
+      ptr(0, input_name(0));
+      ptr(1, out_name);
+    } else if (op == "GlobalAveragePool") {
+      d.op = OPENHEX_HTP_OP_GLOBAL_AVGPOOL_F32;
+      SetDims(d.idims, in0->shape4);
+      ptr(0, input_name(0));
+      ptr(1, out_name);
+    } else if (op == "MatMul") {
+      HtpTensorPlan* b = ensure_input(1);
+      if (!in0 || !b || !in0->is_float || !b->is_float) return nullptr;
+      d.op = OPENHEX_HTP_OP_MATMUL_F32;
+      SetDims(d.idims, in0->shape4);
+      SetDims(d.kdims, b->shape4);
+      d.fattr[0] = 1.0f;
+      ptr(0, input_name(0));
+      ptr(1, input_name(1));
+      ptr(2, out_name);
+    } else if (op == "Gemm") {
+      HtpTensorPlan* b = ensure_input(1);
+      if (!in0 || !b || !in0->is_float || !b->is_float) return nullptr;
+      d.op = OPENHEX_HTP_OP_GEMM_F32;
+      SetDims(d.idims, in0->shape4);
+      SetDims(d.kdims, b->shape4);
+      d.attrs[0] = AttrInt(*node, "transB", 0);
+      (void)AttrInt(*node, "transA", 0);
+      d.fattr[0] = AttrFloat(*node, "alpha", 1.0f);
+      d.fattr[1] = AttrFloat(*node, "beta", 1.0f);
+      ptr(0, input_name(0));
+      ptr(1, input_name(1));
+      if (ins.size() > 2 && ins[2] && ins[2]->Exists()) {
+        if (!EnsureTensor(*plan, graph, ins[2]->Name())) return nullptr;
+        ptr(2, input_name(2));
+      }
+      ptr(3, out_name);
+    } else if (op == "BatchNormalization") {
+      if (ins.size() < 5) return nullptr;
+      for (size_t k = 0; k < 5; ++k) {
+        if (!EnsureTensor(*plan, graph, input_name(k))) return nullptr;
+      }
+      d.op = OPENHEX_HTP_OP_BATCHNORM_F32;
+      SetDims(d.idims, in0->shape4);
+      d.fattr[0] = AttrFloat(*node, "epsilon", 1e-5f);
+      ptr(0, input_name(0));
+      ptr(1, input_name(1));
+      ptr(2, input_name(2));
+      ptr(3, input_name(3));
+      ptr(4, input_name(4));
+      ptr(5, out_name);
+    } else if (op == "Concat") {
+      if (ins.size() != 2) return nullptr;
+      HtpTensorPlan* in1 = ensure_input(1);
+      if (!in0 || !in1 || !in0->is_float || !in1->is_float) return nullptr;
+      d.op = OPENHEX_HTP_OP_CONCAT_F32;
+      d.attrs[0] = AttrInt(*node, "axis", 0);
+      SetDims(d.idims, in0->shape4);
+      SetDims(d.kdims, in1->shape4);
+      ptr(0, input_name(0));
+      ptr(1, input_name(1));
+      ptr(2, out_name);
+    } else {
+      return nullptr;
+    }
+    plan->nodes.push_back(std::move(np));
+  }
+
+  // Fused node runtime inputs (only float tensors; int64 shape inputs are evaluated on CPU).
+  const auto& fused_inputs = fused_node.InputDefs();
+  for (size_t i = 0; i < fused_inputs.size(); ++i) {
+    const NodeArg* arg = fused_inputs[i];
+    if (!arg || !arg->Exists()) continue;
+    auto it = plan->tensors.find(arg->Name());
+    if (it == plan->tensors.end()) continue;
+    if (!it->second.is_float || it->second.is_initializer) continue;
+    plan->runtime_inputs.emplace_back(arg->Name(), static_cast<int>(i));
+  }
+  const auto& fused_outputs = fused_node.OutputDefs();
+  for (const NodeArg* arg : fused_outputs) {
+    if (!arg || !arg->Exists()) return nullptr;
+    auto t = EnsureTensor(*plan, graph, arg->Name());
+    if (!t || !t->is_float) return nullptr;
+    plan->output_names.push_back(arg->Name());
+    plan->output_shapes.push_back(t->orig_shape);
+  }
+
+  // Compute per-pointer byte sizes and cache-maintenance hints.
+  for (auto& np : plan->nodes) {
+    for (size_t slot = 0; slot < np.ptr_names.size(); ++slot) {
+      const auto& pname = np.ptr_names[slot];
+      if (pname.empty()) continue;
+      auto tit = plan->tensors.find(pname);
+      if (tit == plan->tensors.end()) return nullptr;
+      np.ptr_bytes[slot] = tit->second.numel * sizeof(float);
+      uint64_t flags = 0;
+      if (pname == np.out_name) {
+        flags |= OPENHEX_HTP_PTR_OUT;
+      } else if (tit->second.is_initializer) {
+        flags |= OPENHEX_HTP_PTR_WEIGHT;
+      } else {
+        for (const auto& ri : plan->runtime_inputs) {
+          if (ri.first == pname) {
+            flags |= OPENHEX_HTP_PTR_HOST_IN;
+            break;
+          }
+        }
+      }
+      np.ptr_flags[slot] = flags;
+    }
+  }
+  return plan;
+}
+
+
+namespace {
+
+bool IsDynamicOp(const std::string& op) {
+  static const char* kOps[] = {
+      "Conv", "Clip", "Add", "Sub", "Mul", "Div", "Relu", "Sigmoid", "Tanh",
+      "Softmax", "MaxPool", "AveragePool", "GlobalAveragePool", "MatMul", "Gemm",
+      "BatchNormalization", "Concat"};
+  for (const char* s : kOps) {
+    if (op == s) return true;
+  }
+  return false;
+}
+
+bool GetElemType(const NodeArg* arg, int* et) {
+  if (!arg || !arg->Exists()) return false;
+  const auto* tp = arg->TypeAsProto();
+  if (!tp || !tp->has_tensor_type()) return false;
+  *et = tp->tensor_type().elem_type();
+  return true;
+}
+
+int RankIfKnown(const NodeArg* arg) {
+  if (!arg || !arg->Exists()) return -1;
+  const auto* shape = arg->Shape();
+  return shape ? shape->dim_size() : -1;
+}
+
+bool GetScalarFloatFromGraph(const GraphViewer& graph, const std::string& name, float* out) {
+  const TensorProto* tp = graph.GetConstantInitializer(name, true);
+  if (!tp || tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) return false;
+  size_t n = 1;
+  for (int i = 0; i < tp->dims_size(); ++i) n *= static_cast<size_t>(tp->dims(i));
+  if (n != 1) return false;
+  if (tp->raw_data().size() == sizeof(float)) {
+    std::memcpy(out, tp->raw_data().data(), sizeof(float));
+    return true;
+  }
+  if (tp->float_data_size() == 1) {
+    *out = tp->float_data(0);
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+bool IsOrtHtpNodeSupportedDynamic(const GraphViewer& graph, const Node& node) {
+  const auto& op = node.OpType();
+  if (!IsDynamicOp(op)) return false;
+  if (!node.Domain().empty() && node.Domain() != "ai.onnx") return false;
+
+  int real_outputs = 0;
+  for (const auto* out : node.OutputDefs()) {
+    if (out && out->Exists()) ++real_outputs;
+  }
+  if (real_outputs != 1 || node.OutputDefs().empty()) return false;
+  int out_et = 0;
+  if (!GetElemType(node.OutputDefs()[0], &out_et) ||
+      out_et != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
+    return false;
+  }
+  int out_rank = RankIfKnown(node.OutputDefs()[0]);
+
+  const auto& ins = node.InputDefs();
+  auto in = [&](size_t i) -> const NodeArg* { return i < ins.size() ? ins[i] : nullptr; };
+  auto float_rank = [&](size_t i, int lo, int hi) -> bool {
+    const NodeArg* a = in(i);
+    if (!a || !a->Exists()) return false;
+    int et = 0;
+    if (!GetElemType(a, &et) || et != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) return false;
+    int r = RankIfKnown(a);
+    if (r >= 0 && (r < lo || r > hi)) return false;
+    return true;
+  };
+
+  if (op == "Clip") {
+    if (!float_rank(0, 0, 4) || (out_rank >= 0 && out_rank > 4)) return false;
+    for (size_t i = 1; i <= 2; ++i) {
+      if (in(i) && in(i)->Exists()) {
+        float v = 0.0f;
+        if (!GetScalarFloatFromGraph(graph, in(i)->Name(), &v)) return false;
+      }
+    }
+    return true;
+  }
+  if (op == "Relu" || op == "Sigmoid" || op == "Tanh" || op == "Softmax") {
+    return float_rank(0, 0, 4) && (out_rank < 0 || out_rank <= 4);
+  }
+  if (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") {
+    return float_rank(0, 0, 4) && float_rank(1, 0, 4) &&
+           (out_rank < 0 || out_rank <= 4);
+  }
+  if (op == "Conv") {
+    if (ins.size() < 2 || ins.size() > 3) return false;
+    if (!float_rank(0, 4, 4) || !float_rank(1, 4, 4)) return false;
+    if (in(2) && in(2)->Exists() && !float_rank(2, 1, 4)) return false;
+    if (out_rank >= 0 && out_rank != 4) return false;
+    auto it = node.GetAttributes().find("auto_pad");
+    if (it != node.GetAttributes().end() && !it->second.s().empty() &&
+        it->second.s() != "NOTSET" && it->second.s() != "SAME_UPPER" &&
+        it->second.s() != "SAME_LOWER") {
+      return false;
+    }
+    return true;
+  }
+  if (op == "MaxPool" || op == "AveragePool") {
+    return ins.size() >= 1 && float_rank(0, 4, 4) &&
+           (out_rank < 0 || out_rank == 4) && PoolAttrsSupported(node, op == "AveragePool");
+  }
+  if (op == "GlobalAveragePool") {
+    return float_rank(0, 4, 4) && (out_rank < 0 || out_rank == 4);
+  }
+  if (op == "MatMul") {
+    return ins.size() == 2 && float_rank(0, 2, 2) && float_rank(1, 2, 2) &&
+           (out_rank < 0 || out_rank == 2);
+  }
+  if (op == "Gemm") {
+    if (ins.size() < 2 || ins.size() > 3) return false;
+    if (!float_rank(0, 2, 2) || !float_rank(1, 2, 2)) return false;
+    if (in(2) && in(2)->Exists() && !float_rank(2, 1, 2)) return false;
+    if (out_rank >= 0 && out_rank != 2) return false;
+    if (AttrInt(node, "transA", 0) != 0) return false;
+    return true;
+  }
+  if (op == "BatchNormalization") {
+    if (ins.size() < 5) return false;
+    if (!float_rank(0, 4, 4)) return false;
+    if (out_rank >= 0 && out_rank != 4) return false;
+    for (size_t i = 1; i < 5; ++i) {
+      if (!float_rank(i, 1, 1)) return false;
+    }
+    return true;
+  }
+  if (op == "Concat") {
+    if (ins.size() != 2) return false;
+    if (!float_rank(0, 4, 4) || !float_rank(1, 4, 4)) return false;
+    if (out_rank >= 0 && out_rank != 4) return false;
+    int64_t axis = AttrInt(node, "axis", 0);
+    return axis >= 0 && axis < 4;
+  }
+  return false;
+}
+
+std::shared_ptr<HtpGraphTemplate> BuildOrtHtpTemplate(const GraphViewer& graph,
+                                                       const Node& fused_node) {
+  auto tpl = std::make_shared<HtpGraphTemplate>();
+
+  auto ensure_tensor = [&](const std::string& name) -> bool {
+    auto it = tpl->tensors.find(name);
+    if (it != tpl->tensors.end()) return true;
+    HtpTemplateTensor tt;
+    if (const TensorProto* init = graph.GetConstantInitializer(name, true)) {
+      HtpTensorPlan tmp;
+      if (!LoadInitializer(*init, init->data_type(), tmp)) return false;
+      tt.is_initializer = true;
+      tt.elem_type = init->data_type();
+      tt.is_float = tmp.is_float;
+      tt.is_int64 = tmp.is_int64;
+      tt.init_shape = tmp.orig_shape;
+      tt.init_data = std::move(tmp.init_data);
+    } else {
+      const NodeArg* arg = graph.GetNodeArg(name);
+      int et = 0;
+      if (!GetElemType(arg, &et)) return false;
+      tt.elem_type = et;
+      tt.is_float = (et == ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+      tt.is_int64 = (et == ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    }
+    tpl->tensors.emplace(name, std::move(tt));
+    return true;
+  };
+
+  for (auto idx : graph.GetNodesInTopologicalOrder()) {
+    const Node* node = graph.GetNode(idx);
+    if (!node) continue;
+    if (!IsOrtHtpNodeSupportedDynamic(graph, *node)) {
+      std::fprintf(stderr, "[openhex][htp] template: unsupported dynamic node %s (%s)\n",
+                   node->Name().c_str(), node->OpType().c_str());
+      return nullptr;
+    }
+    const auto& op = node->OpType();
+    const auto& ins = node->InputDefs();
+    const auto& outs = node->OutputDefs();
+    auto input_name = [&](size_t i) -> std::string {
+      if (i >= ins.size() || !ins[i] || !ins[i]->Exists()) return "";
+      return ins[i]->Name();
+    };
+    std::string out_name = outs[0]->Name();
+    if (!ensure_tensor(out_name)) return nullptr;
+
+    HtpTemplateNode tn;
+    tn.op_type = op;
+    tn.name = node->Name();
+    tn.out_name = out_name;
+    openhex_htp_desc_t& d = tn.desc;
+    std::memset(&d, 0, sizeof(d));
+    d.ndim = OPENHEX_HTP_MAX_DIMS;
+
+    auto set_ptr = [&](int slot, const std::string& name) -> bool {
+      if (name.empty()) return true;
+      if (!ensure_tensor(name)) return false;
+      tn.ptr_names[slot] = name;
+      return true;
+    };
+
+    if (op == "Relu" || op == "Sigmoid" || op == "Tanh") {
+      d.op = (op == "Relu") ? OPENHEX_HTP_OP_RELU_F32
+             : (op == "Sigmoid") ? OPENHEX_HTP_OP_SIGMOID_F32
+                                 : OPENHEX_HTP_OP_TANH_F32;
+      if (!set_ptr(0, input_name(0)) || !set_ptr(1, out_name)) return nullptr;
+    } else if (op == "Softmax") {
+      d.op = OPENHEX_HTP_OP_SOFTMAX_F32;
+      d.attrs[0] = AttrInt(*node, "axis", -1);  // normalized at runtime once rank is known
+      if (!set_ptr(0, input_name(0)) || !set_ptr(1, out_name)) return nullptr;
+    } else if (op == "Clip") {
+      d.op = OPENHEX_HTP_OP_CLIP_F32;
+      float lo = -std::numeric_limits<float>::max();
+      float hi = std::numeric_limits<float>::max();
+      if (const auto* amin = FindAttr(*node, "min")) lo = amin->f();
+      if (const auto* amax = FindAttr(*node, "max")) hi = amax->f();
+      if (ins.size() > 1 && ins[1] && ins[1]->Exists()) {
+        if (!GetScalarFloatFromGraph(graph, ins[1]->Name(), &lo)) return nullptr;
+      }
+      if (ins.size() > 2 && ins[2] && ins[2]->Exists()) {
+        if (!GetScalarFloatFromGraph(graph, ins[2]->Name(), &hi)) return nullptr;
+      }
+      d.fattr[0] = lo;
+      d.fattr[1] = hi;
+      if (!set_ptr(0, input_name(0)) || !set_ptr(1, out_name)) return nullptr;
+    } else if (op == "Add" || op == "Sub" || op == "Mul" || op == "Div") {
+      d.op = (op == "Add") ? OPENHEX_HTP_OP_ADD_F32
+             : (op == "Sub") ? OPENHEX_HTP_OP_SUB_F32
+             : (op == "Mul") ? OPENHEX_HTP_OP_MUL_F32
+                             : OPENHEX_HTP_OP_DIV_F32;
+      if (!set_ptr(0, input_name(0)) || !set_ptr(1, input_name(1)) || !set_ptr(2, out_name))
+        return nullptr;
+    } else if (op == "Conv") {
+      d.op = OPENHEX_HTP_OP_CONV2D_F32;
+      d.attrs[0] = AttrInt(*node, "group", 1);
+      auto strides = AttrInts(*node, "strides", {1, 1});
+      auto dilations = AttrInts(*node, "dilations", {1, 1});
+      if (strides.size() < 2 || dilations.size() < 2) return nullptr;
+      d.attrs[1] = strides[0];
+      d.attrs[2] = strides[1];
+      d.attrs[7] = dilations[0];
+      d.attrs[8] = dilations[1];
+      auto pads = AttrInts(*node, "pads", {0, 0, 0, 0});
+      if (pads.size() == 4) {
+        d.attrs[3] = pads[0];
+        d.attrs[4] = pads[1];
+        d.attrs[5] = pads[2];
+        d.attrs[6] = pads[3];
+      }
+      std::string auto_pad = AttrString(*node, "auto_pad", "NOTSET");
+      if (auto_pad == "SAME_UPPER") d.attrs[11] = 1;
+      else if (auto_pad == "SAME_LOWER") d.attrs[11] = 2;
+      if (!set_ptr(0, input_name(0)) || !set_ptr(1, input_name(1))) return nullptr;
+      if (ins.size() > 2 && ins[2] && ins[2]->Exists()) {
+        if (!set_ptr(2, input_name(2))) return nullptr;
+      }
+      if (!set_ptr(3, out_name)) return nullptr;
+    } else if (op == "MaxPool" || op == "AveragePool") {
+      d.op = (op == "MaxPool") ? OPENHEX_HTP_OP_MAXPOOL_F32 : OPENHEX_HTP_OP_AVGPOOL_F32;
+      auto ks = AttrInts(*node, "kernel_shape", {});
+      auto strides = AttrInts(*node, "strides", {1, 1});
+      auto pads = AttrInts(*node, "pads", {0, 0, 0, 0});
+      if (ks.size() != 2 || strides.size() < 2 || pads.size() != 4) return nullptr;
+      d.attrs[0] = ks[0];
+      d.attrs[1] = ks[1];
+      d.attrs[2] = strides[0];
+      d.attrs[3] = strides[1];
+      d.attrs[4] = pads[0];
+      d.attrs[5] = pads[1];
+      d.attrs[6] = pads[2];
+      d.attrs[7] = pads[3];
+      if (!set_ptr(0, input_name(0)) || !set_ptr(1, out_name)) return nullptr;
+    } else if (op == "GlobalAveragePool") {
+      d.op = OPENHEX_HTP_OP_GLOBAL_AVGPOOL_F32;
+      if (!set_ptr(0, input_name(0)) || !set_ptr(1, out_name)) return nullptr;
+    } else if (op == "MatMul") {
+      d.op = OPENHEX_HTP_OP_MATMUL_F32;
+      d.fattr[0] = 1.0f;
+      if (!set_ptr(0, input_name(0)) || !set_ptr(1, input_name(1)) || !set_ptr(2, out_name))
+        return nullptr;
+    } else if (op == "Gemm") {
+      d.op = OPENHEX_HTP_OP_GEMM_F32;
+      d.attrs[0] = AttrInt(*node, "transB", 0);
+      d.fattr[0] = AttrFloat(*node, "alpha", 1.0f);
+      d.fattr[1] = AttrFloat(*node, "beta", 1.0f);
+      if (!set_ptr(0, input_name(0)) || !set_ptr(1, input_name(1))) return nullptr;
+      if (ins.size() > 2 && ins[2] && ins[2]->Exists()) {
+        if (!set_ptr(2, input_name(2))) return nullptr;
+      }
+      if (!set_ptr(3, out_name)) return nullptr;
+    } else if (op == "BatchNormalization") {
+      if (ins.size() < 5) return nullptr;
+      d.op = OPENHEX_HTP_OP_BATCHNORM_F32;
+      d.fattr[0] = AttrFloat(*node, "epsilon", 1e-5f);
+      for (size_t k = 0; k < 5; ++k) {
+        if (!set_ptr(static_cast<int>(k), input_name(k))) return nullptr;
+      }
+      if (!set_ptr(5, out_name)) return nullptr;
+    } else if (op == "Concat") {
+      if (ins.size() != 2) return nullptr;
+      d.op = OPENHEX_HTP_OP_CONCAT_F32;
+      d.attrs[0] = AttrInt(*node, "axis", 0);
+      if (!set_ptr(0, input_name(0)) || !set_ptr(1, input_name(1)) || !set_ptr(2, out_name))
+        return nullptr;
+    } else {
+      return nullptr;
+    }
+    tpl->nodes.push_back(std::move(tn));
+  }
+
+  const auto& fused_inputs = fused_node.InputDefs();
+  for (size_t i = 0; i < fused_inputs.size(); ++i) {
+    const NodeArg* arg = fused_inputs[i];
+    if (!arg || !arg->Exists()) continue;
+    auto it = tpl->tensors.find(arg->Name());
+    if (it == tpl->tensors.end()) continue;
+    if (!it->second.is_float || it->second.is_initializer) continue;
+    tpl->runtime_inputs.emplace_back(arg->Name(), static_cast<int>(i));
+  }
+  for (const NodeArg* arg : fused_node.OutputDefs()) {
+    if (!arg || !arg->Exists()) return nullptr;
+    int et = 0;
+    if (!GetElemType(arg, &et) || et != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) return nullptr;
+    if (!ensure_tensor(arg->Name())) return nullptr;
+    tpl->output_names.push_back(arg->Name());
+  }
+  return tpl;
+}
+
+}  // namespace openhex

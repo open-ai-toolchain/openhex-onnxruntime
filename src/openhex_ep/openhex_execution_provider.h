@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "openhex_ep/graph/plan_builder.h"
+#include "openhex_ep/htp/htp_driver.h"
 #include "openhex_ep/openhex_session_options.h"
 #include "openhex_ep/runtime/hexagon_buffer.h"
 #include "openhex_ep/runtime/hexagon_device.h"
@@ -29,12 +30,16 @@ class OpenHexContext {
   bool Execute(const std::vector<ExecutionPlan>& plans, Profiler* profiler = nullptr);
   const SessionOptions& Options() const { return options_; }
   HexagonDevice& Device() { return device_; }
+  HtpSession& Htp() { return htp_; }
+  bool HtpReady() const { return htp_ready_; }
   Profiler& GetProfiler() { return profiler_; }
 
  private:
   SessionOptions options_;
   HexagonDevice device_;
   HexagonQueue queue_;
+  HtpSession htp_;
+  bool htp_ready_ = false;
   Profiler profiler_;
   bool initialized_ = false;
 };

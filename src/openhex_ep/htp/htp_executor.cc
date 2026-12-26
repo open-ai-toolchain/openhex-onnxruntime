@@ -1,0 +1,129 @@
+#include "openhex_ep/htp/htp_executor.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+#include "onnxruntime_c_api.h"
+
+namespace openhex {
+namespace {
+constexpr size_t kTensorAlign = 64;
+
+size_t AlignUp(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
+
+bool CheckStatus(const OrtApi* api, OrtStatus* st, const char* what) {
+  if (!st) return true;
+  std::fprintf(stderr, "[openhex][htp] %s failed: %s\n", what, api->GetErrorMessage(st));
+  api->ReleaseStatus(st);
+  return false;
+}
+}  // namespace
+
+bool HtpExecState::Init(HtpSession& session, const HtpGraphPlan& plan) {
+  if (initialized) return ok;
+  initialized = true;
+  ok = false;
+  if (!session.is_open()) return false;
+
+  // Layout the plan in its own block of the shared arena.
+  std::unordered_map<std::string, size_t> rel;
+  size_t end = 0;
+  for (const auto& kv : plan.tensors) {
+    const auto& t = kv.second;
+    if (!t.is_float) continue;
+    end = AlignUp(end, kTensorAlign);
+    rel[kv.first] = end;
+    end += t.numel * sizeof(float);
+  }
+  end = AlignUp(end + 64, kTensorAlign);
+  size_t block_base = 0;
+  if (!session.Reserve(end, &block_base)) {
+    std::fprintf(stderr, "[openhex][htp] arena reserve %zu bytes failed\n", end);
+    return false;
+  }
+  for (const auto& kv : rel) offsets[kv.first] = block_base + kv.second;
+  char* base = static_cast<char*>(session.arena().host);
+  for (const auto& kv : plan.tensors) {
+    const auto& t = kv.second;
+    if (!t.is_initializer || !t.is_float) continue;
+    auto it = offsets.find(kv.first);
+    if (it == offsets.end()) continue;
+    std::memcpy(base + it->second, t.init_data.data(), t.init_data.size());
+  }
+  if (!session.SyncFull()) {
+    std::fprintf(stderr, "[openhex][htp] initial cache sync failed\n");
+    return false;
+  }
+  ok = true;
+  return true;
+}
+
+bool ExecuteHtpPlan(const HtpGraphPlan& plan, HtpExecState& state, HtpSession& session,
+                    const OrtApi* api, OrtKernelContext* context) {
+  if (!state.initialized) {
+    if (!state.Init(session, plan)) return false;
+  }
+  if (!state.ok) return false;
+  char* base = static_cast<char*>(session.arena().host);
+
+  for (const auto& in : plan.runtime_inputs) {
+    const OrtValue* value = nullptr;
+    if (!CheckStatus(api, api->KernelContext_GetInput(context, static_cast<size_t>(in.second), &value),
+                     "KernelContext_GetInput"))
+      return false;
+    if (!value) return false;
+    void* src = nullptr;
+    if (!CheckStatus(api, api->GetTensorMutableData(const_cast<OrtValue*>(value), &src), "GetTensorMutableData"))
+      return false;
+    auto tit = plan.tensors.find(in.first);
+    if (tit == plan.tensors.end()) return false;
+    auto oit = state.offsets.find(in.first);
+    if (oit == state.offsets.end()) return false;
+    std::memcpy(base + oit->second, src, tit->second.numel * sizeof(float));
+  }
+
+  for (const auto& node : plan.nodes) {
+    openhex_htp_desc_t desc = node.desc;
+    for (size_t i = 0; i < 8; ++i) {
+      desc.ptr_bytes[i] = node.ptr_bytes[i];
+      desc.ptr_flags[i] = node.ptr_flags[i];
+      if (node.ptr_names[i].empty()) {
+        desc.ptr[i] = 0;
+        continue;
+      }
+      auto oit = state.offsets.find(node.ptr_names[i]);
+      if (oit == state.offsets.end()) {
+        std::fprintf(stderr, "[openhex][htp] missing offset for tensor %s (node %s op %s)\n",
+                     node.ptr_names[i].c_str(), node.name.c_str(), node.op_type.c_str());
+        return false;
+      }
+      desc.ptr[i] = session.dsp_base() + oit->second;
+    }
+    if (!session.Execute(&desc)) {
+      std::fprintf(stderr, "[openhex][htp] node %s (%s) failed\n", node.name.c_str(), node.op_type.c_str());
+      return false;
+    }
+  }
+
+  for (size_t i = 0; i < plan.output_names.size(); ++i) {
+    const auto& name = plan.output_names[i];
+    auto oit = state.offsets.find(name);
+    if (oit == state.offsets.end()) {
+      std::fprintf(stderr, "[openhex][htp] missing output tensor %s\n", name.c_str());
+      return false;
+    }
+    const auto& shape = plan.output_shapes[i];
+    OrtValue* out = nullptr;
+    if (!CheckStatus(api, api->KernelContext_GetOutput(context, i, shape.data(), shape.size(), &out),
+                     "KernelContext_GetOutput"))
+      return false;
+    void* dst = nullptr;
+    if (!CheckStatus(api, api->GetTensorMutableData(out, &dst), "GetTensorMutableData(output)")) return false;
+    auto tit = plan.tensors.find(name);
+    std::memcpy(dst, base + oit->second, tit->second.numel * sizeof(float));
+  }
+  return true;
+}
+
+}  // namespace openhex

@@ -72,6 +72,26 @@ Notes:
 - `scripts/eval/convert_qnn_models.sh`: ONNX -> DLC for A. MNIST, MobileNetV2, SqueezeNet, ResNet50-v2 convert and match ORT CPU golden (max abs err ≤ 6e-6, cosine ≥ 0.999999). **SSD-MobileNetV1 (`ssd_mobilenet_v1_12.onnx`) is blocked**: it contains ONNX `Loop` ops (`generic_loop_Loop__42` / `__74`) and QAIRT reports `No translation registered for op type onnx_loop`. Fallback Tiny-YOLOv3 is downloaded and used for M-05 when conversion passes; this is documented in the report.
 - `scripts/eval/run_qnn_native.sh --mode host|device`: A column runner. `host` validates conversion using QNN CPU backend; `device` pushes QAIRT Android arm64 runtime + HTP v73 skeleton to `/data/local/tmp/openhex/qnn` and runs `qairt-net-run --use_htp` / `qairt-throughput-net-run --backend htp`.
 
+## Direct-HTP DSP library + OpenHex ORT build (column C)
+```bash
+source scripts/env/openhex_env.sh
+./scripts/build/build_htp_dsp.sh                         # builds build/htp/libopenhex-htp-v73.so; refreshes htp/generated*
+./scripts/build/integrate_ort.sh                         # syncs src/openhex_ep + htp common/generated files into ~/openhex-src/onnxruntime-openhex
+./scripts/build/build_ort_android.sh --mode openhex --target onnxruntime
+./scripts/build/package_ort_android.sh --mode openhex    # dist/ort-openhex-android-arm64/{lib,bin,htp,configs,...}
+```
+Device staging and C run env:
+```bash
+adb push dist/ort-openhex-android-arm64/lib/libonnxruntime.so /data/local/tmp/openhex/ort-openhex/lib/
+adb push dist/ort-openhex-android-arm64/bin/openhex_run dist/ort-openhex-android-arm64/bin/openhex_bench /data/local/tmp/openhex/ort-openhex/bin/
+adb push dist/ort-openhex-android-arm64/htp/libopenhex-htp-v73.so /data/local/tmp/openhex/ort-openhex/htp/
+adb shell 'cd /data/local/tmp/openhex/ort-openhex && \
+  LD_LIBRARY_PATH=$PWD/lib ADSP_LIBRARY_PATH="$PWD/htp;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp" \
+  ./bin/openhex_bench --model /data/local/tmp/openhex/models/mnist-8.onnx --ep openhex --warmup 2 --runs 10'
+```
+- Note: ORT's `utils.cc` `ProviderIsCpuBased` includes OpenHex via `apply_ort_patches.py`; without it ORT inserts `MemcpyToHost/FromHost` nodes assigned to OpenHex and session init fails with "Kernel not found".
+- HTP runtime constraints: enable unsigned PD on CDSP domain 3; use system `/vendor/lib64/libcdsprpc.so` on device (do not put Hexagon SDK's `libcdsprpc.so` in `LD_LIBRARY_PATH`); DSP lib is loaded from the `ADSP_LIBRARY_PATH`/managed path via `file:///libopenhex-htp-v73.so?...&_dom=cdsp&_session=0`.
+
 ## Two build modes
 1. **Complete OpenHex ONNX Runtime package (v0.1 delivery)**: take ONNX Runtime v1.20.1 source (`~/openhex-src/onnxruntime`), add `onnxruntime/core/providers/openhex/` and register `OpenHexExecutionProvider` in ORT provider factory, then build Android arm64 with `-Donnxruntime_USE_OPENHEX=ON`.
 2. **Standalone dev build (this repo)**: `./scripts/build/build_openhex_android.sh` for fast EP/runtime iteration against `ORT_ROOT` and `HEXAGON_SDK_ROOT`.

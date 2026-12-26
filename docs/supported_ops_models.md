@@ -10,10 +10,24 @@
 | M-05 | SSD-MobileNetV1 (`ssd_mobilenet_v1_12.onnx`) | 1x3x300x300 | https://github.com/onnx/models/tree/main/validated/vision/object_detection_segmentation/ssd-mobilenetv1 |
 | M-05b | Tiny-YOLOv3 (`tiny-yolov3-11.onnx`, fallback only) | 1x3x416x416 | https://github.com/onnx/models/tree/main/validated/vision/object_detection_segmentation/tiny-yolov3 |
 
-## Kernel registry (v0.1 target P0 set)
-Registered in `src/openhex_ep/kernels/kernel_registry.cc` as stubs pending T-010 HTP implementation:
-Identity, Add, Mul, Sub, Div, MatMul, Gemm, Conv, MaxPool, AveragePool, GlobalAveragePool, Relu, Relu6, Sigmoid, Tanh, Softmax, Reshape, Transpose, Concat, Resize, Flatten, Squeeze, Unsqueeze, Constant, Cast, Shape, Gather, Slice, Pad, BatchNormalization, Split, QuantizeLinear, DequantizeLinear.
+## Implemented direct-HTP kernels (v0.1, FP32, no QNN)
+DSP side (`htp/main.c` -> `libopenhex-htp-v73.so`) provides:
+- Copy/Identity (also used for Reshape/Flatten/Squeeze/Unsqueeze/Dropout shape-preserving copies)
+- Add, Sub, Mul, Div (equal-shape, NCHW channel `[1,C,1,1]` broadcast, generic NumPy broadcast)
+- Relu, Clip, Sigmoid, Tanh, Softmax (arbitrary axis normalized at plan time)
+- Conv2D (4D NCHW, groups incl. depthwise, asymmetric pads, auto_pad SAME_UPPER/SAME_LOWER, dilations); fast 1x1 pointwise and stride-1 vectorized spatial paths
+- MaxPool, AveragePool (count_include_pad=0), GlobalAveragePool
+- MatMul, Gemm (transB, alpha/beta, optional bias)
+- BatchNormalization (inference, 5 inputs)
+- Concat (2 inputs, rank 4, any axis)
+
+Host planner (`src/openhex_ep/htp/ort_htp_plan.cc`, `htp_dynamic.cc`) supports static-shaped graphs plus runtime shape-inferred plans for dynamic/symbolic shapes (enables SSD-MobileNetV1 backbone partitions). Cluster/CPU fallback remains for unsupported ops (e.g. Loop, NMS, Cast, Shape/Gather/Slice, Transpose, Split, Resize, Expand, NonMaxSuppression).
+
+## Locked-model coverage on device (SM8550, column C)
+- MNIST, MobileNetV2, SqueezeNet, ResNet50-v2: full optimized graph runs on HTP in one partition (C FP32 matches D golden, max_abs <= 1.2e-5, cosine >= 0.9999999999).
+- SSD-MobileNetV1: 110/249 nodes claimed on HTP in 4 partitions (86/15/8/1); remaining preprocessing/postprocessing ops (Loop/NMS/Cast/shape/transpose/etc.) run on ORT CPU EP. First output (`detection_boxes`) matches D golden exactly.
 
 ## Known limits (v0.1)
-- HTP kernel execution is a skeleton until Hexagon SDK bring-up completes.
+- HTP kernels are scalar/compiler-auto-vectorized FP32 reference kernels (no hand-tuned HVX/HMX intrinsics, no FP16/QDQ), so C latency is much slower than QNN HTP (see report caveats).
+- Dynamic-shape plans are built on first Run; shape-changing ops (Reshape/Transpose/Split/Resize) are left on CPU and split partitions.
 - No runtime preemption / multi-process NPU arbitration (design reserved only).

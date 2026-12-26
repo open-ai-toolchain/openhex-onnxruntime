@@ -46,6 +46,12 @@ def main() -> int:
     # 1. Copy OpenHex EP sources + ORT glue into ORT's provider directory.
     dst = src / "onnxruntime" / "core" / "providers" / "openhex"
     shutil.copytree(ort / "src" / "openhex_ep", dst / "openhex_ep", dirs_exist_ok=True)
+    # Direct HTP FastRPC interface: shared op descriptor + generated client stub/header.
+    htp_dst = dst / "openhex_ep" / "htp"
+    htp_dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ort / "htp" / "openhex_htp_common.h", htp_dst / "openhex_htp_common.h")
+    shutil.copy2(ort / "htp" / "generated" / "openhex_htp.h", htp_dst / "openhex_htp.h")
+    shutil.copy2(ort / "htp" / "generated" / "openhex_htp_stub.c", htp_dst / "openhex_htp_stub.c")
     shutil.copytree(ort / "ort_integration" / "core" / "providers" / "openhex",
                     dst, dirs_exist_ok=True)
     shutil.copy2(ort / "ort_integration" / "cmake" / "onnxruntime_providers_openhex.cmake",
@@ -88,6 +94,12 @@ def main() -> int:
     patch_file(src / "include" / "onnxruntime" / "core" / "graph" / "constants.h", [
         ('constexpr const char* kQnnExecutionProvider = "QNNExecutionProvider";',
          '\n' + MARKER_CPP + '\nconstexpr const char* kOpenHexExecutionProvider = "OpenHexExecutionProvider";'),
+    ])
+    # OpenHex tensors live in host-visible (rpcmem-mapped) memory and are copied by the
+    # provider, so ORT must treat the EP as CPU-based and not insert device Memcpy nodes.
+    patch_file(src / "onnxruntime" / "core" / "framework" / "utils.cc", [
+        ('         provider_type == onnxruntime::kQnnExecutionProvider ||',
+         '\n' + MARKER_CPP + '\n         provider_type == onnxruntime::kOpenHexExecutionProvider ||'),
     ])
     patch_file(src / "onnxruntime" / "core" / "providers" / "get_execution_providers.cc", [
         ('        {\n            kQnnExecutionProvider,\n#ifdef USE_QNN\n            true,\n#else\n            false,\n#endif\n        },',

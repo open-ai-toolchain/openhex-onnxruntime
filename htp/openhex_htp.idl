@@ -1,0 +1,15 @@
+// OpenHex direct HTP FastRPC interface (no QNN dependency).
+#ifndef OPENHEX_HTP_IDL
+#define OPENHEX_HTP_IDL
+
+#include "AEEStdDef.idl"
+#include "remote.idl"
+
+interface openhex_htp : remote_handle64 {
+    AEEResult start();
+    AEEResult mmap(in uint32 fd, in uint64 size, rout uint64 dsp_va);
+    AEEResult munmap(in uint64 dsp_va, in uint64 size);
+    AEEResult execute(in uint64 desc_va);
+};
+
+#endif /* OPENHEX_HTP_IDL */

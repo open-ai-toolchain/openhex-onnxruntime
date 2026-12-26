@@ -7,10 +7,18 @@
 #include "openhex_ep/utils/logging.h"
 
 #if defined(OPENHEX_WITH_ORT_INTERNAL)
-#include "core/graph/constants.h"
-#include "core/graph/graph_viewer.h"
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <unordered_set>
+
 #include "core/framework/compute_capability.h"
 #include "core/framework/node_index_info.h"
+#include "core/graph/constants.h"
+#include "core/graph/graph_viewer.h"
+#include "core/providers/partitioning_utils.h"
+#include "openhex_ep/htp/htp_executor.h"
+#include "openhex_ep/htp/ort_htp_plan.h"
 #endif
 
 namespace openhex {
@@ -20,10 +28,13 @@ OpenHexContext::OpenHexContext(const SessionOptions& options)
 
 bool OpenHexContext::Initialize() {
   if (initialized_) return true;
-  initialized_ = device_.Initialize(options_.perf_profile);
+  bool device_ok = device_.Initialize(options_.perf_profile);
+  htp_ready_ = htp_.Open();
+  initialized_ = true;
   OPENHEX_LOG_INFO("OpenHexContext initialized (priority=" + options_.priority +
-                   ", perf_profile=" + options_.perf_profile + ")");
-  return initialized_;
+                   ", perf_profile=" + options_.perf_profile +
+                   ", htp_ready=" + (htp_ready_ ? "true" : "false") + ")");
+  return device_ok;
 }
 
 std::vector<ExecutionPlan> OpenHexContext::Compile(
@@ -39,58 +50,49 @@ std::vector<ExecutionPlan> OpenHexContext::Compile(
 
 bool OpenHexContext::Execute(const std::vector<ExecutionPlan>& plans, Profiler* profiler) {
   if (!initialized_ && !Initialize()) return false;
-  Profiler local;
-  Profiler* p = profiler ? profiler : &local;
-  for (const auto& plan : plans) {
-    for (int i = 0; i < static_cast<int>(plan.subgraph.op_types.size()); ++i) {
-      auto fn = KernelRegistry::Instance().Get(plan.subgraph.op_types[i]);
-      if (!fn) return false;
-      p->BeginPhase("h2d");
-      p->EndPhase("h2d");
-      if (!queue_.Submit(i, p)) return false;
-      if (!queue_.Wait(p)) return false;
-      p->BeginPhase("d2h");
-      p->EndPhase("d2h");
-    }
-  }
-  return true;
+  (void)plans;
+  (void)profiler;
+  return htp_ready_;
 }
 
 #if defined(OPENHEX_WITH_ORT_INTERNAL)
-namespace {
-std::string TrimDomain(const std::string& domain) { return domain.empty() ? "ai.onnx" : domain; }
-}  // namespace
 
 OpenHexExecutionProvider::OpenHexExecutionProvider(const SessionOptions& options)
-    : onnxruntime::IExecutionProvider(onnxruntime::kOpenHexExecutionProvider), ctx_(options) {}
+    : onnxruntime::IExecutionProvider(onnxruntime::kOpenHexExecutionProvider), ctx_(options) {
+  ctx_.Initialize();
+}
 
 std::vector<std::unique_ptr<onnxruntime::ComputeCapability>>
 OpenHexExecutionProvider::GetCapability(const onnxruntime::GraphViewer& graph_viewer,
                                         const IKernelLookup& /*kernel_lookup*/) const {
-  std::vector<std::string> names, ops, domains;
+  if (!ctx_.HtpReady() || graph_viewer.IsSubgraph()) return {};
+
+  const bool trace = std::getenv("OPENHEX_HTP_TRACE") != nullptr;
+  std::unordered_set<const onnxruntime::Node*> supported_nodes;
   for (const auto& node : graph_viewer.Nodes()) {
-    names.push_back(node.Name());
-    ops.push_back(node.OpType());
-    domains.push_back(TrimDomain(node.Domain()));
-  }
-  auto subgraphs = BuildSubgraphPlans(names, ops, domains);
-
-  // Map node names back to ORT node indices for capability reporting.
-  std::unordered_map<std::string, std::size_t> name_to_idx;
-  for (std::size_t i = 0; i < names.size(); ++i) name_to_idx[names[i]] = i;
-
-  std::vector<std::unique_ptr<onnxruntime::ComputeCapability>> result;
-  for (const auto& subgraph : subgraphs) {
-    auto cap = std::make_unique<onnxruntime::ComputeCapability>();
-    cap->sub_graph = std::make_unique<onnxruntime::IndexedSubGraph>();
-    for (const auto& name : subgraph.node_names) {
-      auto it = name_to_idx.find(name);
-      if (it != name_to_idx.end()) cap->sub_graph->nodes.push_back(it->second);
+    bool stat = IsOrtHtpNodeSupported(node);
+    bool dyn = !stat && IsOrtHtpNodeSupportedDynamic(graph_viewer, node);
+    if (stat || dyn) {
+      supported_nodes.insert(&node);
+      if (trace) std::fprintf(stderr, "[openhex][cap] claim%s %s (%s)\n", dyn ? "-dyn" : "",
+                             node.Name().c_str(), node.OpType().c_str());
+    } else if (trace) {
+      std::fprintf(stderr, "[openhex][cap] skip  %s (%s)\n", node.Name().c_str(), node.OpType().c_str());
     }
-    cap->sub_graph->SetMetaDef(std::make_unique<onnxruntime::IndexedSubGraph::MetaDef>());
-    result.push_back(std::move(cap));
   }
-  return result;
+  if (supported_nodes.empty()) return {};
+
+  auto counter = std::make_shared<int>(0);
+  auto generate_name = [counter]() { return "OpenHex_" + std::to_string((*counter)++); };
+  auto partitions = onnxruntime::utils::CreateSupportedPartitions(
+      graph_viewer, supported_nodes, {}, generate_name, "OpenHex",
+      onnxruntime::kOpenHexExecutionProvider, nullptr, false);
+  if (trace) {
+    for (const auto& p : partitions) {
+      std::fprintf(stderr, "[openhex][cap] partition nodes=%zu\n", p->sub_graph->nodes.size());
+    }
+  }
+  return partitions;
 }
 
 onnxruntime::common::Status OpenHexExecutionProvider::Compile(
@@ -98,25 +100,63 @@ onnxruntime::common::Status OpenHexExecutionProvider::Compile(
     std::vector<onnxruntime::NodeComputeInfo>& node_compute_funcs) {
   for (const auto& entry : fused_nodes_and_graphs) {
     const auto& graph = entry.filtered_graph.get();
-
-    std::vector<std::string> names, ops, domains;
+    const auto& fused_node = entry.fused_node.get();
+    bool all_static = true;
     for (const auto& node : graph.Nodes()) {
-      names.push_back(node.Name());
-      ops.push_back(node.OpType());
-      domains.push_back(TrimDomain(node.Domain()));
+      if (!IsOrtHtpNodeSupported(node)) {
+        all_static = false;
+        break;
+      }
     }
-    auto plans = ctx_.Compile(names, ops, domains);
-
-    // v0.1 stub compute function: real HTP kernel dispatch is implemented in T-010.
-    auto state = std::make_shared<std::vector<ExecutionPlan>>(std::move(plans));
-    node_compute_funcs.push_back(onnxruntime::NodeComputeInfo{
-        nullptr,
-        [state](onnxruntime::FunctionState, const OrtApi*, OrtKernelContext*) -> onnxruntime::common::Status {
-          OPENHEX_LOG_INFO("OpenHex fused node executed (" + std::to_string(state->size()) +
-                           " subgraphs; HTP kernel dispatch pending T-010)");
-          return onnxruntime::common::Status::OK();
-        },
-        nullptr});
+    HtpSession* htp = &ctx_.Htp();
+    if (all_static) {
+      auto plan = BuildOrtHtpPlan(graph, fused_node);
+      if (!plan) {
+        return onnxruntime::common::Status(
+            onnxruntime::common::ONNXRUNTIME, onnxruntime::common::FAIL,
+            "OpenHex: failed to build HTP plan for fused node " + fused_node.Name());
+      }
+      auto state = std::make_shared<HtpExecState>();
+      node_compute_funcs.push_back(onnxruntime::NodeComputeInfo{
+          [](onnxruntime::ComputeContext*, onnxruntime::FunctionState* state) -> int {
+            if (state) *state = nullptr;
+            return 0;
+          },
+          [plan, state, htp](onnxruntime::FunctionState, const OrtApi* api,
+                             OrtKernelContext* context) -> onnxruntime::common::Status {
+            if (!ExecuteHtpPlan(*plan, *state, *htp, api, context)) {
+              return onnxruntime::common::Status(
+                  onnxruntime::common::ONNXRUNTIME, onnxruntime::common::FAIL,
+                  "OpenHex: HTP execution failed");
+            }
+            return onnxruntime::common::Status::OK();
+          },
+          [](onnxruntime::FunctionState) {}});
+    } else {
+      auto tpl = BuildOrtHtpTemplate(graph, fused_node);
+      if (!tpl) {
+        return onnxruntime::common::Status(
+            onnxruntime::common::ONNXRUNTIME, onnxruntime::common::FAIL,
+            "OpenHex: failed to build dynamic HTP template for fused node " + fused_node.Name());
+      }
+      auto dyn = std::make_shared<HtpDynamicState>();
+      dyn->tpl = tpl;
+      node_compute_funcs.push_back(onnxruntime::NodeComputeInfo{
+          [](onnxruntime::ComputeContext*, onnxruntime::FunctionState* state) -> int {
+            if (state) *state = nullptr;
+            return 0;
+          },
+          [dyn, htp](onnxruntime::FunctionState, const OrtApi* api,
+                     OrtKernelContext* context) -> onnxruntime::common::Status {
+            if (!dyn->Run(*htp, api, context)) {
+              return onnxruntime::common::Status(
+                  onnxruntime::common::ONNXRUNTIME, onnxruntime::common::FAIL,
+                  "OpenHex: dynamic HTP execution failed");
+            }
+            return onnxruntime::common::Status::OK();
+          },
+          [](onnxruntime::FunctionState) {}});
+    }
   }
   return onnxruntime::common::Status::OK();
 }

@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$ROOT/scripts/env/openhex_env.sh"
 
-MODE="qnn"; API=31; JOBS=10; SRC=""; BUILD_DIR=""; EXTRA_DEFINES=()
+MODE="qnn"; API=31; JOBS=10; SRC=""; BUILD_DIR=""; EXTRA_DEFINES=(); TARGET=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) MODE="$2"; shift 2 ;;
@@ -16,6 +16,7 @@ while [[ $# -gt 0 ]]; do
     --src) SRC="$2"; shift 2 ;;
     --build-dir) BUILD_DIR="$2"; shift 2 ;;
     --define) EXTRA_DEFINES+=("$2"); shift 2 ;;
+    --target) TARGET="$2"; shift 2 ;;
     *) echo "Unknown arg: $1"; exit 2 ;;
   esac
 done
@@ -55,6 +56,7 @@ case "$MODE" in
     ;;
 esac
 for d in "${EXTRA_DEFINES[@]}"; do ARGS+=(--cmake_extra_defines "$d"); done
+[[ -n "$TARGET" ]] && ARGS+=(--target "$TARGET")
 
 cd "$SRC"
 python3 tools/ci_build/build.py "${ARGS[@]}" 2>&1 | tee "$BUILD_DIR.log"

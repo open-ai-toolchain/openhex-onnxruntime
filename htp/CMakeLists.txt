@@ -7,7 +7,10 @@ include_directories(
     ${HEXAGON_SDK_ROOT}/incs
     ${HEXAGON_SDK_ROOT}/incs/stddef
     ${HEXAGON_SDK_ROOT}/ipc/fastrpc/incs
+    ${HEXAGON_SDK_ROOT}/rtos/qurt/computev73/include
+    ${HEXAGON_SDK_ROOT}/rtos/qurt/computev73/include/qurt
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/llama
     ${CMAKE_CURRENT_BINARY_DIR})
 
 set(HTP_LIB openhex-htp-${DSP_VERSION})

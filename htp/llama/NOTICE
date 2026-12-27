@@ -1,0 +1,16 @@
+# Third-party notice: ggml Hexagon HTP helpers
+
+The files in this directory are derived from the `ggml-hexagon/htp`
+HTP kernels in `llama.cpp` (https://github.com/ggml-org/llama.cpp),
+specifically `ggml/src/ggml-hexagon/htp/`.
+
+License: MIT
+Copyright (c) 2023-2026 The ggml authors
+
+These are low-level HVX/HMX intrinsic helper headers (and, in later
+steps, kernel implementations) reused under the OpenHex project to
+accelerate direct-HTP ONNX Runtime kernels without any QNN dependency.
+
+Original files are left largely intact; any OpenHex-specific
+modifications are marked inline. The full license text is included in
+the repository LICENSE.

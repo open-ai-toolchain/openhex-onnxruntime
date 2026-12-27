@@ -11,6 +11,9 @@
 #include "openhex_htp.h"
 #include "openhex_htp_common.h"
 
+// Reused HVX/HMX intrinsics from llama.cpp (ggml-hexagon/htp), MIT license.
+#include "hvx-utils.h"
+
 // Single shared arena mapped on the DSP. The DSP maps it write-back cached for
 // fast tensor/weight access; explicit cache maintenance at RPC boundaries keeps
 // it coherent with the host's uncached rpcmem writes/reads.
@@ -118,7 +121,12 @@ static void op_binary(const openhex_htp_desc_t *d, int kind) {
   int b_same = (bd[0] == od[0] && bd[1] == od[1] && bd[2] == od[2] && bd[3] == od[3]);
 
   if (a_same && b_same) {
-    for (int64_t i = 0; i < n; ++i) out[i] = bin_apply(kind, a[i], b[i]);
+    // Explicit HVX vectorized elementwise (llama.cpp hvx-arith helpers).
+    const uint32_t n32 = (uint32_t) n;
+    if (kind == 0)      hvx_add_f32((uint8_t *) out, (const uint8_t *) a, (const uint8_t *) b, n32);
+    else if (kind == 1) hvx_sub_f32((uint8_t *) out, (const uint8_t *) a, (const uint8_t *) b, n32);
+    else if (kind == 2) hvx_mul_f32((uint8_t *) out, (const uint8_t *) a, (const uint8_t *) b, n32);
+    else                hvx_div_f32((uint8_t *) out, (const uint8_t *) a, (const uint8_t *) b, n32);
     return;
   }
 
@@ -168,13 +176,10 @@ static void op_unary(const openhex_htp_desc_t *d, int kind) {
   const float *in = fptr(d->ptr[0]);
   float *out = fptr_mut(d->ptr[1]);
   if (kind == 0) {
-    for (int64_t i = 0; i < n; ++i) out[i] = in[i] > 0.0f ? in[i] : 0.0f;
+    hvx_max_scalar_f32((uint8_t *) out, (const uint8_t *) in, 0.0f, (int) n);
   } else if (kind == 1) {
     float lo = d->fattr[0], hi = d->fattr[1];
-    for (int64_t i = 0; i < n; ++i) {
-      float v = in[i];
-      out[i] = v < lo ? lo : (v > hi ? hi : v);
-    }
+    hvx_clamp_scalar_f32((uint8_t *) out, (const uint8_t *) in, lo, hi, (int) n);
   } else if (kind == 2) {
     for (int64_t i = 0; i < n; ++i) out[i] = 1.0f / (1.0f + expf(-in[i]));
   } else if (kind == 3) {

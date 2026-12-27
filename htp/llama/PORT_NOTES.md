@@ -43,9 +43,24 @@ DSP 内核几乎都依赖：
 > 结论：**算法/intrinsics 可复用，但 op 入口绑定主机参数生成，不能整文件直连。**
 > 因此 v0.2 用“拿 intrinsics + 自写内核”的方式落地。
 
+## 实测结论（device_v01 复测，2026-12-27）
+- **P0-3 elementwise HVX 生效**：用 `hvx_add/sub/mul/div_f32` + `hvx_max_scalar_f32`/`hvx_clamp_scalar_f32`
+  重写 Add/Mul/Relu/Clip 后：
+  - MobileNetV2：924ms → **824ms**（约 -11%），精度不变（max_abs 1.05e-5，argmax 一致）
+  - MNIST：基本不变（conv 主导，elementwise 占比小），精度不变
+- **手写 HVX 1x1 pointwise conv 无收益**：自写 OC_B=8 分块 micro-kernel（`Q6_Vqf32_vmpy_VsfVsf` +
+  `Q6_Vqf32_vadd_Vqf32Vqf32` 累加），正确性可达成（max_abs 8.3e-6），但延迟反而从 824ms 升到 ~1030ms
+  （编译器对简单的 per-oc 空间向量化循环已经优化得很好）。**结论：pointwise conv 的瓶颈在矩阵引擎，
+  不是 HVX 向量 FMA；需要 HMX 才能进一步提速。** 该 micro-kernel 已回滚。
+
+## 修正后的关键结论
+- 单纯手写 HVX 对 1x1 conv 无收益；**真正的提速必须走 HMX**（`conv2d-ops.c` 的 HMX_WINDOW/HMX_TILED 或
+  `matmul-hmx-f16.h`/`matmul-hmx-w8a8.c`），而这需要移植“运行时子集”：VTCM staging + hmx_queue + 权重重排。
+- FP32 HVX 路径已被编译器吃满；后续 P0-5/P1 的重心是 **HMX Conv/Gemm + INT8/W4A8**，而不是继续手写 HVX。
+
 ## 后续 TODO（修正后）
-- [ ] P0-3：`htp/kernels/` 拆分 `main.c`，用 `hvx-utils.h` 重写 elementwise/pool（HVX FP32）
-- [ ] P0-4：用 `hvx-utils.h`/`hvx-mm-kernels-float` 的思路自写 FP32 HVX Gemm
-- [ ] P0-5：FP16 Conv/Gemm（自写，参考 `hmx-utils.h`/`hmx-mm-f16-kernels.h` 的 tile 布局）
-- [ ] P1：INT8 W8A8 + INT4 packed 权重（参考 `hmx-w8a8-utils.h` 的 pack/unpack）
+- [x] P0-3：elementwise HVX（已完成并验证，MobileNet -11%）
+- [ ] P0-4：HMX 运行时子集 shim（htp-ctx/tensor/vtcm/hmx-queue 单线程化），先接 `matmul-hmx-f16`（Gemm）
+- [ ] P0-5：HMX Conv（`conv2d-ops.c`，DDR 直算单线程先跑通，再补 VTCM/DMA）
+- [ ] P1：INT8 W8A8（`matmul-hmx-w8a8.c`）+ INT4 packed 权重（`hmx-w8a8-utils.h`）
 - [ ] P2：cache/RPC/epilogue 融合 + profiling + device_v02 报告

@@ -27,6 +27,13 @@ Host planner (`src/openhex_ep/htp/ort_htp_plan.cc`, `htp_dynamic.cc`) supports s
 - MNIST, MobileNetV2, SqueezeNet, ResNet50-v2: full optimized graph runs on HTP in one partition (C FP32 matches D golden, max_abs <= 1.2e-5, cosine >= 0.9999999999).
 - SSD-MobileNetV1: 110/249 nodes claimed on HTP in 4 partitions (86/15/8/1); remaining preprocessing/postprocessing ops (Loop/NMS/Cast/shape/transpose/etc.) run on ORT CPU EP. First output (`detection_boxes`) matches D golden exactly.
 
+## v0.2 HMX FP16 paths
+- Conv (group=1, batch=1, dilation=1, stride-h any, stride-w 1/2, any kxk): HMX FP16 (1x1 direct HVX im2col; row-wise kxk/strided/padded) with bias; grouped/depthwise Conv uses HVX FP32 depthwise kernel (stride 1/2, k3x3/5x5) or scalar fallback.
+- Gemm (transB=1, alpha=beta=1, 2D weight initializer, optional 1D bias): HMX FP16. MatMul remains FP32.
+- Dynamic-shape graphs (SSD): eligible Convs converted to HMX at runtime plan build; remaining supported ops run on FP32 HVX/scalar kernels.
+- Still FP32: Relu/Clip/Sigmoid/Tanh/Softmax, Add/Sub/Mul/Div (HVX for equal shapes; scalar for broadcast), MaxPool/AveragePool/GlobalAveragePool, BatchNormalization, Concat, Reshape/Identity/MatMul/Gemm fallback, SSD CPU fallback (Loop/NMS/Cast/shape ops).
+- Not yet implemented: INT8 W8A8 HMX and INT4 packed weights (W4A8).
+
 ## Known limits (v0.1)
 - HTP kernels are scalar/compiler-auto-vectorized FP32 reference kernels (no hand-tuned HVX/HMX intrinsics, no FP16/QDQ), so C latency is much slower than QNN HTP (see report caveats).
 - Dynamic-shape plans are built on first Run; shape-changing ops (Reshape/Transpose/Split/Resize) are left on CPU and split partitions.

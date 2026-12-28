@@ -29,9 +29,9 @@
 - **Models**: all 5 locked ONNX models downloaded + sha256-pinned; Tiny-YOLOv3 fallback also cached.
 - **Column A (QNN native)**: QAIRT converter + runtime installed. MNIST, MobileNetV2, SqueezeNet, ResNet50-v2 convert to DLC and match ORT CPU golden on host (`artifacts/qnn_host_validation/report.md`). SSD-MobileNetV1 conversion is blocked by ONNX `Loop` ops (`onnx_loop`); Tiny-YOLOv3-11 fallback also contains `Loop`/NMS, so A is `N/A` for M-05 with reason documented.
 - **Column B (ORT+QNN EP)**: Android arm64 ORT built (`dist/ort-qnn-android-arm64/`) and verified on **Xiaomi 13 / SM8550 (Android 16)** over wireless ADB; QNN EP runs HTP v73 for MNIST/MobileNetV2/SqueezeNet/ResNet50-v2 (static batch=1 copies for dynamic-batch models). Requires `backend_path=libQnnHtp.so`, `soc_model=43`; do not shadow `libcdsprpc.so`.
-- **Column C (OpenHex ORT)**: Android arm64 OpenHex ONNX Runtime built (`dist/ort-openhex-android-arm64/`) with `OpenHexExecutionProvider` executing custom **direct-HTP FastRPC FP32 kernels** (`htp/main.c` + `libopenhex-htp-v73.so`, **no QNN dependency**). MNIST, MobileNetV2, SqueezeNet, ResNet50-v2 run their full optimized graph in one HTP partition; SSD-MobileNetV1 runs 110/249 nodes in 4 HTP partitions (86/15/8/1) with CPU fallback for Loop/NMS/Cast/shape ops. All 5 C outputs match ORT CPU FP32 golden (SSD first output; max_abs <= 1.2e-5, cosine >= 0.9999999999). Kernels are scalar/compiler-auto-vectorized FP32 reference kernels, so C latency is much slower than QNN HTP; C used reduced iterations (warmup 2/runs 10; ResNet50 warmup 1/runs 5). See report caveats.
+- **Column C (OpenHex ORT)**: Android arm64 OpenHex ONNX Runtime built (`dist/ort-openhex-android-arm64/`) with `OpenHexExecutionProvider` executing direct-HTP FastRPC kernels (`htp/main.c`, `htp/hmx_f16_core.c`, `libopenhex-htp-v73.so`, **no QNN dependency**). **v0.2**: self-contained HMX FP16 tile GEMM core (from llama.cpp MIT intrinsics/kernel patterns), one-time weight prepacking, 1x1 and row-wise kxk/strided/padded Conv, Gemm, dynamic-shape SSD Convs, plus HVX FP32 depthwise/elementwise. All 5 latency targets are met: mnist 1.63 ms, mobilenetv2 106.96 ms, squeezenet 128.21 ms, resnet50_v2 311.67 ms, ssd_mobilenetv1 308.09 ms (6.2x–96.8x faster than v0.1 C). Cosine >= 0.9999 and argmax match for all; FP16-level max_abs (SSD 1.02e-4, MNIST 6.1e-4, MobileNet 1.8e-2, SqueezeNet 1.0e-2, ResNet50 9.0e-3) misses the 1e-4 target. INT8 W8A8 / INT4 packed weights remain next milestone. See `benchmarks/reports/device_v02_summary.md`.
 - **Column D (ORT CPU FP32)**: all 5 locked models executed on SM8550 and match host FP32 golden (cosine 1.0).
-- **Device report**: `benchmarks/reports/device_v01_summary.md` + `device_v01_results.csv` (A/B/C/D, with blockers documented). On-device A/B/C/D summary: A 4/5 (SSD blocked by ONNX Loop), B QNN EP 4 full-HTP + SSD partial 45/249 nodes, C 4 full-HTP + SSD partial 110/249 nodes (FP32 direct HTP, unoptimized), D 5/5.
+- **Device reports**: v0.1 (`benchmarks/reports/device_v01_summary.md` + `device_v01_results.csv`), v0.2 (`benchmarks/reports/device_v02_summary.md` + `device_v02_results.csv`, artifacts in `artifacts/device_v02/` including per-op profile JSON). On-device A/B/C/D: A 4/5 (SSD blocked by ONNX Loop), B QNN EP 4 full-HTP + SSD partial 45/249 nodes, C 4 full-HTP + SSD partial 110/249 nodes (v0.1 FP32; v0.2 HMX FP16), D 5/5.
 
 ## v0.1 Device Results (Xiaomi 13 / SM8550 / HTP v73)
 
@@ -62,6 +62,20 @@ Key caveats:
 - **C (OpenHex ORT)**: direct FastRPC/HTP FP32 kernels, no QNN dependency. MNIST/MobileNetV2/SqueezeNet/ResNet50-v2 run their full optimized graph in one HTP partition; SSD-MobileNetV1 runs 110/249 nodes in 4 partitions (86/15/8/1) + CPU fallback for Loop/NMS/Cast/shape ops. C is functional FP32 reference code (scalar/auto-vectorized HVX, not hand-tuned), so its latency is not competitive with QNN HTP.
 - **SSD accuracy**: compares only the first output tensor (`detection_boxes`); mAP evaluation is not implemented in v0.1.
 - Model variants: MobileNetV2/ResNet50-v2 use static batch=1 ONNX copies (originals have dynamic batch); SSD input is NHWC `uint8 [1,300,300,3]`.
+
+## v0.2 Device Results (Xiaomi 13 / SM8550 / HTP v73)
+
+Full report: [`benchmarks/reports/device_v02_summary.md`](benchmarks/reports/device_v02_summary.md), [`benchmarks/reports/device_v02_results.csv`](benchmarks/reports/device_v02_results.csv), raw JSON/dumps `artifacts/device_v02/`, per-op profile JSON `artifacts/device_v02/profiles/`. C v0.2 = HMX FP16 conv/gemm + HVX FP32 depthwise/elementwise; C uses warmup 2 / runs 10 on all 5 models.
+
+| Model | A. QNN native | B. ORT+QNN EP | C. OpenHex v0.2 | C v0.1 | C speedup | D. ORT CPU FP32 |
+|---|---|---|---|---|---|---|
+| mnist | mean 2.626 | 0.904 | 1.630 | 10.081 | 6.2x | 0.078 |
+| mobilenetv2 | mean 3.220 | 3.908 | 106.958 | 923.897 | 8.6x | 22.048 |
+| squeezenet | mean 2.729 | 2.022 | 128.208 | 1680.408 | 13.1x | 14.515 |
+| resnet50_v2 | mean 5.622 | 12.155 | 311.666 | 30172.028 | 96.8x | 160.515 |
+| ssd_mobilenetv1 | N/A | 70.863 | 308.087 | 2951.490 | 9.6x | 67.662 |
+
+Accuracy vs D (max_abs / cosine): mnist 6.13e-4 / 0.9999999; mobilenetv2 1.80e-2 / 0.9999973; squeezenet 1.03e-2 / 0.9999998; resnet50_v2 9.04e-3 / 0.9999984; ssd_mobilenetv1 (first output) 1.02e-4 / 1.0000000. All argmax match. INT8 W8A8 / INT4 packed weights are not yet integrated.
 
 ## Repo Layout
 

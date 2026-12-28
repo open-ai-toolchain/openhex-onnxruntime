@@ -162,3 +162,10 @@ DSP 内核几乎都依赖：
     SSD 输出0 1.02e-4 / 1.0（FP16 误差；v0.1 FP32 为 1.19e-7）。
   - 仍为 FP32 路径：depthwise 之后的 Clip/Add 等 elementwise（HVX f32）与 SSD 的 CPU fallback 子图（Loop/NMS/Cast/shape）。
 - 下一步：W8A8 INT8（`hmx-mm-w8a8-kernels.h` / `hmx-w8a8-utils.h`）与 INT4 packed 权重（复用 INT8 计算、DDR 带宽减半）。
+
+
+## M2 最终复测（device_v02，2026-12-28，统一 warmup2/runs10）
+- MNIST p50 1.630 ms（v0.1 10.081，6.2x）；MobileNetV2 106.958 ms（923.897，8.6x）；SqueezeNet 128.208 ms（1680.408，13.1x）；ResNet50-v2 311.666 ms（30172.028，96.8x）；SSD-MobileNetV1 308.087 ms（2951.490，9.6x）。
+- 精度 vs D：cosine 0.9999973–1.0，argmax 全部一致；max_abs MNIST 6.13e-4 / MobileNet 1.80e-2 / SqueezeNet 1.03e-2 / ResNet50 9.04e-3 / SSD 首输出 1.02e-4（FP16 舍入级别，1e-4 目标仅 SSD 接近）。
+- 报告与产物：`benchmarks/reports/device_v02_summary.md`、`device_v02_results.csv`、`artifacts/device_v02/`（raw JSON/bins + `profiles/*_profile.json`）。
+- 剩余瓶颈（profile）：SqueezeNet/ResNet50 MaxPool 标量 FP32（80/52 ms）、Relu（11–30 ms）、SSD Preprocessor Sub/Mul 广播标量（50–58 ms）、MobileNet Clip 19 ms；INT8 W8A8 / INT4 packed weights 未实现，为下一里程碑。

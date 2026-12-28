@@ -19,7 +19,9 @@ void openhex_hmx_gemm_fp16(__fp16 *output, const __fp16 *activation, const __fp1
 // fp16 32x32 tiles -> fp32 [M][N] row-major. M, N multiples of 32.
 void openhex_hmx_unpack_f16_out_to_f32(float *out, const __fp16 *tiles, uint32_t M, uint32_t N);
 
-// bias/scale 256-byte area (32 fp16 lanes, 256-byte aligned).
+// 256-byte aligned HMX scales area: scale=1.0, bias=0 (identity).
+void openhex_hmx_init_identity_scales(__fp16 *scales);
+// 256-byte aligned HMX bias/scale block: scale=1.0, per-column bias[0..n).
 void openhex_hmx_init_scales(__fp16 *scales, const __fp16 *bias, uint32_t n);
 
 #endif

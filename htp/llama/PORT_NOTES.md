@@ -70,10 +70,50 @@ DSP 内核几乎都依赖：
   `n_col_tiles=N/32`、`n_dot_tiles=K/32`、`n_row_tiles=M/32`。
 - 下一步验证：加一个 FastRPC 测试入口，在设备上跑小矩阵 GEMM，比对主机 golden（数值验证 A1+B4）。
 
+## 设备实测：HMX 需要 VTCM（关键结论，2026-12-27）
+- 写了 `tests/htp/test_hmx_gemm.c` 直接调 `openhex_htp_execute` 的 `HMX_PACK_W_F16` / `HMX_GEMM_F16`，
+  用 DDR(rpcmem arena) 里的 tile 跑 32x32 GEMM。
+- 结果：`pack_w/gemm` 都返回 **0x8000040D = AEE_EBADSTATE**，输出全 0。
+  - 根因：`Q6_vscatter_*`（权重重排）和 HMX 的 `mxmem` 都要求 **VTCM** 内存，不能直接操作 DDR。
+- 结论：**HMX 端到端必须先分配 VTCM（`HAP_compute_res_acquire`）+ HMX 加锁
+  （本 SDK 6.7.0.0 用 `HAP_compute_res_hmx_lock3/unlock3`，和 llama 旧代码的 `hmx_param` 不同）**，
+  并把 activation/weight tile 暂存到 VTCM 再算。
+- 下一步：在 DSP `openhex_htp_start` 分配 VTCM + 锁 HMX，`HMX_GEMM_F16` 内部做 DDR→VTCM→DDR staging，
+  重跑 `test_hmx_gemm` 验数值。
+
 ## 后续 TODO（修正后）
 - [x] P0-3：elementwise HVX（已完成并验证，MobileNet -11%）
 - [x] A1：HMX FP16 tile GEMM 核心 + 权重重排（已编译进库）
-- [ ] B4：设备端小矩阵 GEMM 数值自测（比对主机 golden）
+- [x] B4-1：设备端 GEMM 测试 harness + 发现「HMX 需 VTCM」
+- [x] B4-2：DSP 分配 VTCM + HMX 锁 + DDR↔VTCM staging，GEMM 数值自测通过（4/4 PASS）
+
+## B4-2 完成（2026-12-28）：HMX FP16 GEMM 在设备上数值通过
+- **VTCM 分配**（ASLR 无关，本机 SM8550/v73）：
+  - `HAP_compute_res_query_VTCM(0, &total, &tl, &avail, &al)` 拿 avail（8MB）；
+  - `HAP_compute_res_attr_init` + `set_serialize(0)` + **`set_cache_mode(0)`（non-cached！）**
+    + `set_vtcm_param_v2(avail, avail, avail)` + **`set_hmx_param(1)`**；
+  - `HAP_compute_res_acquire(&attr, 1e6)` → ctx；`HAP_compute_res_attr_get_vtcm_ptr_v2(&attr, &vp, &vs)`
+    得到 VTCM 地址（本机 0xFC000000）。cached 模式下 acquire 后不可直接访问。
+- **HMX 加锁**：v73 上 `HAP_compute_res_hmx_lock3` 返回 0x80000404 (NOT_SUPPORTED，无自主抢占)，
+  必须用 **`HAP_compute_res_hmx_lock2(ctx, HAP_COMPUTE_RES_HMX_NON_SHARED)` / `unlock2`**。
+- **功耗初始化**：在 `openhex_htp_start` 里先做（同 llama `main.c`）：
+  `HAP_power_set_apptype(COMPUTE_CLIENT_CLASS)` → `HAP_power_set_HVX(power_up)` →
+  `HAP_power_set_HMX(power_up)`；否则 HMX 指令不工作。
+- **DSP staging**：`HMX_PACK_W_F16`、`HMX_PACK_ACT_F32`、`HMX_GEMM_F16` 均把输入拷贝进 VTCM
+  （2048B 对齐），计算后拷回 DDR；`HAP_mmap` 映射为 writeback cached，必须靠 descriptor 的
+  `ptr_flags`（HOST_IN → invalidate；OUT → flush；WEIGHT → 常驻）做 cache 维护，否则读到旧数据。
+- **关键坑：v73 的 256B bias/scale 寄存器块布局**（`bias = mxmem2(addr)`，`cvt.hf/:after.hf` 使用）：
+  - 不是「scale 向量 + bias 向量」两半；而是 **32 列 × 2 个 32-bit word**：
+    前 128B 每个 word = `fp16 scale`（低 16 位）+ `fp16 bias`（高 16 位），即 **(scale, bias) 交错对**；
+    后 128B 在 FP16 路径下须为 0。输出列 j = `scale_j * acc_j + bias_j`。
+  - 之前 `openhex_hmx_init_identity_scales` 用 `Q6_Vh_vsplat_R(0x3c00)`（16-bit splat）导致每个
+    32-bit word 为 (1.0, 1.0) → 结果恒定 `+1.0` 偏移；正确写法是
+    **`hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00))`**（32-bit splat 0x00003c00）。
+  - 探针还发现后 128B 字段在 FP16 路径会被解释为其它控制位（bit10 = 取反等），故必须清零。
+- **设备测试**：`tests/htp/test_hmx_gemm.c` 覆盖 (M,N,K) = 32×32×32、64×64×64、32×96×1024、
+  128×128×128，全部 `PASS`（max_abs 0.0012–0.0023，fp16 舍入级别）。
+- 下一步：把 HMX FP16 GEMM 接入 host plan（权重 setup 时打包一次到 DDR，运行时打包 activation，
+  GEMM 输出直接 fp32），先替换 MobileNetV2/MNIST 的大 Conv/Gemm。
 - [ ] P0-4：HMX 运行时子集 shim（htp-ctx/tensor/vtcm/hmx-queue 单线程化），接 `matmul-hmx-f16`
 - [ ] P0-5：HMX Conv（`conv2d-ops.c`，DDR 直算单线程先跑通，再补 VTCM/DMA）
 - [ ] P1：INT8 W8A8（`matmul-hmx-w8a8.c`）+ INT4 packed 权重（`hmx-w8a8-utils.h`）

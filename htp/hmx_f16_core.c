@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "hmx_f16_core.h"
 #include "hvx-utils.h"
@@ -89,54 +90,80 @@ void openhex_hmx_gemm_fp16(__fp16 *restrict output, const __fp16 *restrict activ
             out_tile += HMX_FP16_TILE_N_ELMS;
         }
     }
+    // Drain HMX VTCM stores before the caller reads them with scalar/HVX loads.
+    asm volatile("syncht" ::: "memory");
 }
 
 // ---------------------------------------------------------------------------
-// Column scales (bias): write 32 fp16 values replicated into the 256-byte area
-// that HMX_SET_BIAS consumes. `scales` must be 256-byte aligned (256 bytes).
+// HMX FP16 conversion bias/scale register block (256 bytes per bank).
+// On v73 the block is 32 columns x 8 bytes: the first 128 bytes hold one
+// 32-bit word per output column with fp16 scale in the low half and fp16
+// (post-scale) bias in the high half, i.e. (scale, bias) interleaved pairs;
+// the second 128 bytes are zero for the FP16 conversion path.
+// Output column j = scale_j * acc_j + bias_j.
 // ---------------------------------------------------------------------------
+void openhex_hmx_init_identity_scales(__fp16 *scales) {
+    // 32-bit splat: low fp16 = 1.0 (scale), high fp16 = 0.0 (bias).
+    hmx_init_column_scales(scales, Q6_V_vsplat_R(0x3c00));
+}
+
 void openhex_hmx_init_scales(__fp16 *scales, const __fp16 *bias, uint32_t n) {
-    // hmx_init_column_scales writes one scale vector + one zero vector (256 bytes).
-    // Build the scale vector from bias (first 32 lanes valid, pad with 0).
-    HVX_VectorAlias v;
-    for (int i = 0; i < 32; ++i) v.fp16[i] = (i < (int) n) ? bias[i] : (__fp16) 0.0f;
-    hmx_init_column_scales(scales, v.v);
+    volatile HVX_Vector *pv = (volatile HVX_Vector *) scales;
+    uint16_t *bits = (uint16_t *) scales;
+    for (uint32_t j = 0; j < 32; ++j) {
+        uint16_t b = 0;
+        if (j < n) memcpy(&b, &bias[j], sizeof(b));
+        bits[2 * j + 0] = 0x3c00u;  // scale 1.0
+        bits[2 * j + 1] = b;        // bias
+    }
+    pv[1] = Q6_V_vzero();
 }
 
 // ---------------------------------------------------------------------------
-// Activation tiling: fp32 [M][K] row-major -> fp16 32x32 tiles (row-major within
-// each tile). Requires M and K multiples of 32.
-//   tiles[(r0/32)*(K/32) + (c0/32)][rr*32 + cc] = fp16(a[(r0+rr)*K + (c0+cc)])
+// Activation tiling: fp32 [M][K] row-major -> fp16 HMX 32x32 tiles.
+// HMX tile format (matches llama transfer_activation_row_pair_fp32_to_f16):
+// element (row, col) of a tile lives at (row/2)*64 + col*2 + (row%2), i.e.
+// each 128-byte vector holds two adjacent rows interleaved per column.
+// Requires M, K multiples of 32 and 128B-aligned pointers.
 // ---------------------------------------------------------------------------
 void openhex_hmx_pack_f32_act_to_fp16_tiles(__fp16 *tiles, const float *a,
                                             uint32_t M, uint32_t K) {
-    const uint32_t n_col_tiles = K / 32;
-    for (uint32_t r0 = 0; r0 < M; r0 += 32) {
-        for (uint32_t c0 = 0; c0 < K; c0 += 32) {
-            __fp16 *tile = tiles + ((size_t)(r0 / 32) * n_col_tiles + (c0 / 32)) * HMX_FP16_TILE_N_ELMS;
-            for (uint32_t rr = 0; rr < 32; ++rr) {
-                const float *src = a + (size_t)(r0 + rr) * K + c0;
-                __fp16 *dst = tile + (size_t) rr * 32;
-                for (uint32_t cc = 0; cc < 32; ++cc) dst[cc] = (__fp16) src[cc];
-            }
+    const uint32_t n_k_tiles = K / 32;
+    for (uint32_t r = 0; r < M; r += 2) {
+        const uint32_t r0 = r / 32;
+        const uint32_t r1 = r % 32;
+        for (uint32_t c = 0; c < K; c += 32) {
+            HVX_Vector v0 = hvx_vmem(a + (size_t) r * K + c);
+            HVX_Vector v1 = hvx_vmem(a + (size_t) (r + 1) * K + c);
+            HVX_Vector v_out = hvx_vec_f32_to_f16_shuff(v0, v1);
+            __fp16 *tile = tiles + ((size_t) r0 * n_k_tiles + (c / 32)) * HMX_FP16_TILE_N_ELMS;
+            ((HVX_Vector *) tile)[r1 / 2] = v_out;
         }
     }
+    asm volatile("syncht" ::: "memory");
 }
 
 // ---------------------------------------------------------------------------
-// Output un-tiling: fp16 32x32 tiles -> fp32 [M][N] row-major. M, N multiples of 32.
+// Output un-tiling: fp16 HMX 32x32 tiles -> fp32 [M][N] row-major.
+// Inverse of the tile format above (same as llama output transfer): each
+// 128-byte tile vector converts to one even row (lo) and one odd row (hi).
+// M, N multiples of 32; pointers 128B aligned.
 // ---------------------------------------------------------------------------
 void openhex_hmx_unpack_f16_out_to_f32(float *out, const __fp16 *tiles,
                                        uint32_t M, uint32_t N) {
     const uint32_t n_col_tiles = N / 32;
-    for (uint32_t r0 = 0; r0 < M; r0 += 32) {
-        for (uint32_t c0 = 0; c0 < N; c0 += 32) {
-            const __fp16 *tile = tiles + ((size_t)(r0 / 32) * n_col_tiles + (c0 / 32)) * HMX_FP16_TILE_N_ELMS;
-            for (uint32_t rr = 0; rr < 32; ++rr) {
-                float *dst = out + (size_t)(r0 + rr) * N + c0;
-                const __fp16 *src = tile + (size_t) rr * 32;
-                for (uint32_t cc = 0; cc < 32; ++cc) dst[cc] = (float) src[cc];
-            }
+    const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00);
+    for (uint32_t r = 0; r < M; r += 2) {
+        const uint32_t r0 = r / 32;
+        const uint32_t r1 = (r % 32) / 2;
+        for (uint32_t c = 0; c < N; c += 32) {
+            const __fp16 *tile = tiles + ((size_t) r0 * n_col_tiles + (c / 32)) * HMX_FP16_TILE_N_ELMS;
+            HVX_Vector v = ((const HVX_Vector *) tile)[r1];
+            HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(v, one);
+            HVX_Vector o0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
+            HVX_Vector o1 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
+            hvx_vmem_store_nt(out + (size_t) r * N + c, o0);
+            hvx_vmem_store_nt(out + (size_t) (r + 1) * N + c, o1);
         }
     }
 }

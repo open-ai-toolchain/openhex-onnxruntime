@@ -1,7 +1,9 @@
 // OpenHex direct HTP FastRPC skeleton: scalar float32 ONNX kernels (no QNN dependency).
 #include <AEEStdErr.h>
+#include <HAP_compute_res.h>
 #include <HAP_farf.h>
 #include <HAP_mem.h>
+#include <HAP_power.h>
 #include <math.h>
 #include <qurt_memory.h>
 #include <remote.h>
@@ -40,6 +42,68 @@ static inline void cache_flush(uint64_t va, uint64_t bytes) {
                        QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
 }
 
+// ---- VTCM + HMX (for HMX kernels) ----
+static uint8_t *g_vtcm_base = NULL;
+static unsigned int g_vtcm_size = 0;
+static unsigned int g_crm_ctx = 0;
+
+static int openhex_vtcm_init(void) {
+  if (g_vtcm_base) return 0;
+  unsigned int total = 8 * 1024 * 1024;
+  unsigned int avail = 0;
+  compute_res_vtcm_page_t tl, al;
+  if (HAP_compute_res_query_VTCM(0, &total, &tl, &avail, &al) != 0 || avail == 0) return -1;
+  compute_res_attr_t attr;
+  HAP_compute_res_attr_init(&attr);
+  HAP_compute_res_attr_set_serialize(&attr, 0);
+  // Non-cached acquire maps VTCM into this PD immediately (cached mode would
+  // require HAP_compute_res_acquire_cached() before any access).
+  HAP_compute_res_attr_set_cache_mode(&attr, 0);
+  HAP_compute_res_attr_set_vtcm_param_v2(&attr, avail, avail, avail);
+  HAP_compute_res_attr_set_hmx_param(&attr, 1);
+  g_crm_ctx = HAP_compute_res_acquire(&attr, 1000000);
+  if (!g_crm_ctx) return -1;
+  void *vp = NULL;
+  unsigned int vs = 0;
+  if (HAP_compute_res_attr_get_vtcm_ptr_v2(&attr, &vp, &vs) != 0 || vs < 4096) {
+    HAP_compute_res_release(g_crm_ctx);
+    g_crm_ctx = 0;
+    return -1;
+  }
+  g_vtcm_base = (uint8_t *) vp;
+  g_vtcm_size = vs;
+  return 0;
+}
+
+// Returns 0 on success and sets *use_lock2 to 1 (legacy lock2) or 2 (lock3).
+static int openhex_hmx_lock(compute_res_hmx_mutex_t *m, int *use_lock2) {
+  if (!g_crm_ctx) return -1;
+  memset(m, 0, sizeof(*m));
+  // v73 (SM8550) does not support autonomous preemption: lock3 returns
+  // HAP_COMPUTE_RES_NOT_SUPPORTED; use the context-based lock2 instead.
+  if (HAP_compute_res_hmx_lock2(g_crm_ctx, HAP_COMPUTE_RES_HMX_NON_SHARED) == 0) {
+    *use_lock2 = 1;
+    return 0;
+  }
+  if (HAP_compute_res_hmx_lock3(g_crm_ctx, HAP_COMPUTE_RES_HMX_NON_SHARED, m, 1000000) == 0) {
+    if (m->lock && m->mutex) m->lock(m->mutex);
+    *use_lock2 = 2;
+    return 0;
+  }
+  return -1;
+}
+
+static void openhex_hmx_unlock(compute_res_hmx_mutex_t *m, int use_lock2) {
+  if (use_lock2 == 1) {
+    HAP_compute_res_hmx_unlock2(g_crm_ctx, HAP_COMPUTE_RES_HMX_NON_SHARED);
+    return;
+  }
+  if (use_lock2 == 2) {
+    if (m->unlock && m->mutex) m->unlock(m->mutex);
+    HAP_compute_res_hmx_unlock3(g_crm_ctx, HAP_COMPUTE_RES_HMX_NON_SHARED, m);
+  }
+}
+
 AEEResult openhex_htp_open(const char *uri, remote_handle64 *handle) {
   (void)uri;
   if (!handle) return AEE_EBADPARM;
@@ -52,8 +116,34 @@ AEEResult openhex_htp_close(remote_handle64 handle) {
   return AEE_SUCCESS;
 }
 
+static int g_power_ctx = 0;
+
+// Power on HVX + HMX and put this FastRPC PD in the compute client class
+// (same sequence as llama.cpp ggml-hexagon main.c; required before HMX runs).
+static int openhex_power_init(void) {
+  HAP_power_request_t req;
+  memset(&req, 0, sizeof(req));
+  req.type = HAP_power_set_apptype;
+  req.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+  if (HAP_power_set((void *) &g_power_ctx, &req) != AEE_SUCCESS) return -1;
+
+  memset(&req, 0, sizeof(req));
+  req.type = HAP_power_set_HVX;
+  req.hvx.power_up = TRUE;
+  if (HAP_power_set((void *) &g_power_ctx, &req) != AEE_SUCCESS) return -2;
+
+  memset(&req, 0, sizeof(req));
+  req.type = HAP_power_set_HMX;
+  req.hmx.power_up = TRUE;
+  if (HAP_power_set((void *) &g_power_ctx, &req) != AEE_SUCCESS) return -3;
+  return 0;
+}
+
 AEEResult openhex_htp_start(remote_handle64 handle) {
   (void)handle;
+  int prc = openhex_power_init();
+  if (prc != 0) return (AEEResult) (AEE_EFAILED + (prc << 16));
+  if (openhex_vtcm_init() != 0) return AEE_EFAILED;
   return AEE_SUCCESS;
 }
 
@@ -450,20 +540,63 @@ AEEResult openhex_htp_execute(remote_handle64 handle, uint64_t desc_va) {
     case OPENHEX_HTP_OP_GEMM_F32: op_matmul(d, 1); break;
     case OPENHEX_HTP_OP_BATCHNORM_F32: op_batchnorm(d); break;
     case OPENHEX_HTP_OP_CONCAT_F32: op_concat(d); break;
-    case OPENHEX_HTP_OP_HMX_PACK_W_F16:
-      // ptr[0]=fp32 weight [N][K], ptr[1]=fp16 tiles out; attrs[0]=N, attrs[1]=K
-      openhex_hmx_pack_f32_weight_to_fp16_tiles(
-          (__fp16 *) fptr_mut(d->ptr[1]), fptr(d->ptr[0]),
-          (uint32_t) d->attrs[0], (uint32_t) d->attrs[1]);
+    case OPENHEX_HTP_OP_HMX_PACK_W_F16: {
+      // ptr[0]=fp32 weight [N][K] (DDR), ptr[1]=fp16 tiles out (DDR); attrs[0]=N, attrs[1]=K
+      const uint32_t N = (uint32_t) d->attrs[0];
+      const uint32_t K = (uint32_t) d->attrs[1];
+      const size_t tiles_bytes = (size_t) (N / 32) * (K / 32) * 2048;
+      if (!g_vtcm_base || tiles_bytes > g_vtcm_size) return AEE_EFAILED;
+      openhex_hmx_pack_f32_weight_to_fp16_tiles((__fp16 *) g_vtcm_base, fptr(d->ptr[0]), N, K);
+      memcpy(fptr_mut(d->ptr[1]), g_vtcm_base, tiles_bytes);
+      cache_flush(d->ptr[1], tiles_bytes);
       break;
-    case OPENHEX_HTP_OP_HMX_GEMM_F16:
-      // ptr[0]=act tiles, ptr[1]=weight tiles, ptr[2]=scales, ptr[3]=out tiles;
+    }
+    case OPENHEX_HTP_OP_HMX_PACK_ACT_F32: {
+      // ptr[0]=fp32 activation [M][K] (DDR), ptr[1]=fp16 tiles out (DDR);
+      // attrs[0]=M, attrs[1]=K
+      const uint32_t M = (uint32_t) d->attrs[0];
+      const uint32_t K = (uint32_t) d->attrs[1];
+      openhex_hmx_pack_f32_act_to_fp16_tiles((__fp16 *) fptr_mut(d->ptr[1]), fptr(d->ptr[0]), M, K);
+      cache_flush(d->ptr[1], (uint64_t) M * K * sizeof(__fp16));
+      break;
+    }
+    case OPENHEX_HTP_OP_HMX_GEMM_F16: {
+      // ptr[0]=act tiles, ptr[1]=weight tiles, ptr[2]=scales, ptr[3]=out tiles (all DDR);
       // attrs[0]=M, attrs[1]=N, attrs[2]=K
-      openhex_hmx_gemm_fp16(
-          (__fp16 *) fptr_mut(d->ptr[3]), (const __fp16 *) fptr(d->ptr[0]),
-          (const __fp16 *) fptr(d->ptr[1]), (const __fp16 *) fptr(d->ptr[2]),
-          (uint32_t) d->attrs[0] / 32, (uint32_t) d->attrs[1] / 32, (uint32_t) d->attrs[2] / 32);
+      const uint32_t M = (uint32_t) d->attrs[0];
+      const uint32_t N = (uint32_t) d->attrs[1];
+      const uint32_t K = (uint32_t) d->attrs[2];
+      const size_t act_bytes = (size_t) (M / 32) * (K / 32) * 2048;
+      const size_t wt_bytes = (size_t) (N / 32) * (K / 32) * 2048;
+      const size_t out_bytes = (size_t) (M / 32) * (N / 32) * 2048;
+      // HMX tile buffers must be 2048-byte aligned in VTCM.
+      const size_t act_al = (act_bytes + 2047) & ~(size_t) 2047;
+      const size_t wt_al = (wt_bytes + 2047) & ~(size_t) 2047;
+      const size_t out_al = (out_bytes + 2047) & ~(size_t) 2047;
+      const size_t sc_bytes = 2048;
+      if (!g_vtcm_base || act_al + wt_al + sc_bytes + out_al > g_vtcm_size) return AEE_EFAILED;
+      uint8_t *v_act = g_vtcm_base;
+      uint8_t *v_wt = v_act + act_al;
+      uint8_t *v_sc = v_wt + wt_al;
+      uint8_t *v_out = v_sc + sc_bytes;
+      memcpy(v_act, fptr(d->ptr[0]), act_bytes);
+      memcpy(v_wt, fptr(d->ptr[1]), wt_bytes);
+      if (d->ptr[2]) {
+        memcpy(v_sc, fptr(d->ptr[2]), 256);
+      } else {
+        openhex_hmx_init_identity_scales((__fp16 *) v_sc);
+      }
+      compute_res_hmx_mutex_t m;
+      int use_lock2 = 0;
+      if (openhex_hmx_lock(&m, &use_lock2) != 0) return AEE_EFAILED;
+      openhex_hmx_gemm_fp16((__fp16 *) v_out, (const __fp16 *) v_act, (const __fp16 *) v_wt,
+                            (const __fp16 *) v_sc, M / 32, N / 32, K / 32);
+      openhex_hmx_unlock(&m, use_lock2);
+      // ptr[3] receives fp32 [M][N] row-major (unpacked from HMX output tiles).
+      openhex_hmx_unpack_f16_out_to_f32(fptr_mut(d->ptr[3]), (const __fp16 *) v_out, M, N);
+      cache_flush(d->ptr[3], (uint64_t) M * N * sizeof(float));
       break;
+    }
     default: return AEE_EUNSUPPORTEDAPI;
   }
   // Clean output ranges so host uncached reads see fresh data; lines stay cached.

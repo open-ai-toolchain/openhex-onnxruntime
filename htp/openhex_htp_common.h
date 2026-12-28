@@ -30,6 +30,10 @@ enum openhex_htp_op {
   OPENHEX_HTP_OP_BATCHNORM_F32 = 17,
   OPENHEX_HTP_OP_CONCAT_F32 = 18,
   OPENHEX_HTP_OP_CACHE_SYNC_FULL = 99,
+
+  // HMX FP16 tile GEMM primitives (v0.2)
+  OPENHEX_HTP_OP_HMX_PACK_W_F16 = 100,
+  OPENHEX_HTP_OP_HMX_GEMM_F16 = 101,
 };
 
 // Per-pointer cache-maintenance hints for the HTP execute RPC.

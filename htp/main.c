@@ -13,6 +13,7 @@
 
 // Reused HVX/HMX intrinsics from llama.cpp (ggml-hexagon/htp), MIT license.
 #include "hvx-utils.h"
+#include "hmx_f16_core.h"
 
 // Single shared arena mapped on the DSP. The DSP maps it write-back cached for
 // fast tensor/weight access; explicit cache maintenance at RPC boundaries keeps
@@ -449,6 +450,20 @@ AEEResult openhex_htp_execute(remote_handle64 handle, uint64_t desc_va) {
     case OPENHEX_HTP_OP_GEMM_F32: op_matmul(d, 1); break;
     case OPENHEX_HTP_OP_BATCHNORM_F32: op_batchnorm(d); break;
     case OPENHEX_HTP_OP_CONCAT_F32: op_concat(d); break;
+    case OPENHEX_HTP_OP_HMX_PACK_W_F16:
+      // ptr[0]=fp32 weight [N][K], ptr[1]=fp16 tiles out; attrs[0]=N, attrs[1]=K
+      openhex_hmx_pack_f32_weight_to_fp16_tiles(
+          (__fp16 *) fptr_mut(d->ptr[1]), fptr(d->ptr[0]),
+          (uint32_t) d->attrs[0], (uint32_t) d->attrs[1]);
+      break;
+    case OPENHEX_HTP_OP_HMX_GEMM_F16:
+      // ptr[0]=act tiles, ptr[1]=weight tiles, ptr[2]=scales, ptr[3]=out tiles;
+      // attrs[0]=M, attrs[1]=N, attrs[2]=K
+      openhex_hmx_gemm_fp16(
+          (__fp16 *) fptr_mut(d->ptr[3]), (const __fp16 *) fptr(d->ptr[0]),
+          (const __fp16 *) fptr(d->ptr[1]), (const __fp16 *) fptr(d->ptr[2]),
+          (uint32_t) d->attrs[0] / 32, (uint32_t) d->attrs[1] / 32, (uint32_t) d->attrs[2] / 32);
+      break;
     default: return AEE_EUNSUPPORTEDAPI;
   }
   // Clean output ranges so host uncached reads see fresh data; lines stay cached.

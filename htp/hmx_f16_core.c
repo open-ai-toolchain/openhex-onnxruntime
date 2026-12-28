@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "hmx_f16_core.h"
 #include "hvx-utils.h"
 #include "hmx-utils.h"
 #include "hex-fastdiv.h"
@@ -100,4 +101,42 @@ void openhex_hmx_init_scales(__fp16 *scales, const __fp16 *bias, uint32_t n) {
     HVX_VectorAlias v;
     for (int i = 0; i < 32; ++i) v.fp16[i] = (i < (int) n) ? bias[i] : (__fp16) 0.0f;
     hmx_init_column_scales(scales, v.v);
+}
+
+// ---------------------------------------------------------------------------
+// Activation tiling: fp32 [M][K] row-major -> fp16 32x32 tiles (row-major within
+// each tile). Requires M and K multiples of 32.
+//   tiles[(r0/32)*(K/32) + (c0/32)][rr*32 + cc] = fp16(a[(r0+rr)*K + (c0+cc)])
+// ---------------------------------------------------------------------------
+void openhex_hmx_pack_f32_act_to_fp16_tiles(__fp16 *tiles, const float *a,
+                                            uint32_t M, uint32_t K) {
+    const uint32_t n_col_tiles = K / 32;
+    for (uint32_t r0 = 0; r0 < M; r0 += 32) {
+        for (uint32_t c0 = 0; c0 < K; c0 += 32) {
+            __fp16 *tile = tiles + ((size_t)(r0 / 32) * n_col_tiles + (c0 / 32)) * HMX_FP16_TILE_N_ELMS;
+            for (uint32_t rr = 0; rr < 32; ++rr) {
+                const float *src = a + (size_t)(r0 + rr) * K + c0;
+                __fp16 *dst = tile + (size_t) rr * 32;
+                for (uint32_t cc = 0; cc < 32; ++cc) dst[cc] = (__fp16) src[cc];
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output un-tiling: fp16 32x32 tiles -> fp32 [M][N] row-major. M, N multiples of 32.
+// ---------------------------------------------------------------------------
+void openhex_hmx_unpack_f16_out_to_f32(float *out, const __fp16 *tiles,
+                                       uint32_t M, uint32_t N) {
+    const uint32_t n_col_tiles = N / 32;
+    for (uint32_t r0 = 0; r0 < M; r0 += 32) {
+        for (uint32_t c0 = 0; c0 < N; c0 += 32) {
+            const __fp16 *tile = tiles + ((size_t)(r0 / 32) * n_col_tiles + (c0 / 32)) * HMX_FP16_TILE_N_ELMS;
+            for (uint32_t rr = 0; rr < 32; ++rr) {
+                float *dst = out + (size_t)(r0 + rr) * N + c0;
+                const __fp16 *src = tile + (size_t) rr * 32;
+                for (uint32_t cc = 0; cc < 32; ++cc) dst[cc] = (float) src[cc];
+            }
+        }
+    }
 }

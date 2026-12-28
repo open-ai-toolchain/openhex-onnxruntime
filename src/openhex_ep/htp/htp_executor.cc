@@ -1,7 +1,9 @@
 #include "openhex_ep/htp/htp_executor.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "onnxruntime_c_api.h"
@@ -83,6 +85,7 @@ bool ExecuteHtpPlan(const HtpGraphPlan& plan, HtpExecState& state, HtpSession& s
     std::memcpy(base + oit->second, src, tit->second.numel * sizeof(float));
   }
 
+  const bool profile = std::getenv("OPENHEX_HTP_PROFILE") != nullptr;
   for (const auto& node : plan.nodes) {
     openhex_htp_desc_t desc = node.desc;
     for (size_t i = 0; i < 8; ++i) {
@@ -100,9 +103,16 @@ bool ExecuteHtpPlan(const HtpGraphPlan& plan, HtpExecState& state, HtpSession& s
       }
       desc.ptr[i] = session.dsp_base() + oit->second;
     }
+    const auto t0 = std::chrono::steady_clock::now();
     if (!session.Execute(&desc)) {
       std::fprintf(stderr, "[openhex][htp] node %s (%s) failed\n", node.name.c_str(), node.op_type.c_str());
       return false;
+    }
+    if (profile) {
+      const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::steady_clock::now() - t0).count();
+      std::fprintf(stderr, "[openhex][prof] %-44s %-18s %lld us\n",
+                   node.name.c_str(), node.op_type.c_str(), (long long) us);
     }
   }
 

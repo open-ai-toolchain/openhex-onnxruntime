@@ -183,3 +183,19 @@ DSP 内核几乎都依赖：
   - SqueezeNet W8A8 350ms / cos 0.99975；W4A8 350ms / cos 0.833。
   - 结论：**尚未达到 v0.2 精度/延迟验收**。原因：(1) 运行时 im2col 量化仍为标量循环（每元素一次乘加+字节写），且按输出行 32 列做大量小 core_dot 调用（未配对/未合并列块），延迟比 FP16 HMX 慢 3x；(2) W8A8 单层精度足够但深层累积后 MobileNet cos 0.9969（HMX 16-bit 输出量化的右移 p 损失 + 每 superblock 权重 scale）；(3) INT4 每 2048K 才有一个 scale，动态范围不足，需改为 Q4_0 风格每 32/64K block scale 并在运行时 rescale 到 int8/u8 tiles（llama `rescale_q4_0_weight_superblock_impl` 思路），同时向量化量化并使用成对列块大 chunk。
 - 下一步：向量化 im2col 量化（HVX 32x32 字节转置/批量列块）、把 W8A8 输出精度/scale 策略调到 cosine>=0.9999、W4 改为 block-scale packed + rescale；达标后再切默认并更新 device_v02 报告。
+
+## M3b（2026-12-28）：W8/W4 向量化 + 1x1 成对 64 列块
+- `openhex_w8a8_quantize_im2col_k32` 改为 HVX 向量量化：max 向量化；qf32 乘 inv + `hmx_qf32_to_i32_zp128`
+  得 128+q，向量打包 4 个 k 字节为 32-bit word（无需标量转置），向量累加 sum/abs；新增
+  `openhex_w8a8_quantize_im2col_k64` 处理成对 64 列块（paired weight.b [kt][2*1024]，scales/bias 按
+  [ct][g] 布局），core_dot 走 paired 64-col 分支。
+- 1x1 W8/W4 conv 改为按 flat spatial 64 列成对 chunk（`[Kpad][64]` k-major 暂存）；
+  generic kxk 仍按输出行 32 列 chunk（量化已向量化）。host budget 同步。
+- 设备测试 `test_w8a8`：原 GEMM/Conv/depthwise 用例 + 新增 Cout=96/144 大 shape 全部 PASS。
+- 整模型（opt-in）新结果：
+  - MobileNetV2：W8A8 109.5ms（原 322ms）/ cos 0.99673；W4A8 104.8ms（原 318ms）/ cos 0.599。
+  - SqueezeNet：W8A8 136.5ms（原 350ms）/ cos 0.99976；W4A8 133.9ms（原 350ms）/ cos 0.833。
+  - 默认 FP16-HMX 106.2ms / 128.2ms（未改）；W8/W4 延迟已接近/略优于 FP16，但精度仍不达标。
+- 精度根因：W8 是激活/权重双边 8-bit 量化（每层 cos≈0.99999，MobileNet 深层累积 + 残差放大到 0.9967）；
+  W4 目前仍是每 2048K 单一 scale，未实现 Q4_0 每 32K block scale + 运行时 rescale。下一步：混合精度
+  （敏感层/首尾层保留 FP16）+ 校准，W4 改 block-scale packed + rescale；另见 `docs/hexagon_mlir_spike.md`。

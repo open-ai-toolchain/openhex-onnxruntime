@@ -269,8 +269,10 @@ bool BuildPlanFromTemplate(const HtpGraphTemplate& tpl,
               uint64_t vtcm = tiles_bytes + scales_bytes;
               const bool is1x1 = (KH == 1 && KW == 1 && sh == 1 && sw == 1 &&
                                   desc.attrs[3] == 0 && desc.attrs[4] == 0);
-              vtcm += n_kt * 4096u + n_kt * 1024u + n_groups * (128u + 512u);
-              vtcm += n_groups * n_rt64 * 4096u;
+              const uint64_t ncol = is1x1 ? 2u : 1u;
+              vtcm += n_kt * 32u * ncol * 32u * 4u + n_kt * ncol * 1024u;
+              vtcm += ncol * n_groups * (128u + 512u);
+              vtcm += n_groups * n_rt64 * ncol * 4096u;
               if (!is1x1) {
                 const uint64_t owpad = (static_cast<uint64_t>(OW) + 31u) & ~31u;
                 int64_t need = 64 + W;

@@ -37,6 +37,9 @@ void openhex_w8a8_expand_w4_tiles(uint8_t *u8_tiles, const uint8_t *packed_tiles
 void openhex_w8a8_quantize_im2col_k32(uint8_t *wt_tiles, float *wt_scales,
                                       uint8_t *wt_bias, const float *im2col_k,
                                       uint32_t K);
+void openhex_w8a8_quantize_im2col_k64(uint8_t *wt_tiles, float *wt_scales,
+                                      uint8_t *wt_bias, const float *im2col_k,
+                                      uint32_t K);
 
 // HMX W8A8 GEMM: out[M][N] = A_u8[M][K] * B_s8[N][K]^T (+ bias).
 // act_tiles/act_scales from openhex_w8a8_quantize_rows_f32(A);

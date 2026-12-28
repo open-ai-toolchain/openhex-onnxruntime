@@ -536,9 +536,11 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
           uint64_t vtcm = tiles_bytes + scales_bytes;
           const bool is1x1 = (kh == 1 && kw == 1 && d.attrs[1] == 1 && d.attrs[2] == 1 &&
                               d.attrs[3] == 0 && d.attrs[4] == 0);
-          vtcm += static_cast<uint64_t>(n_kt) * 4096u + static_cast<uint64_t>(n_kt) * 1024u;
-          vtcm += static_cast<uint64_t>(n_groups) * (128u + 512u);
-          vtcm += static_cast<uint64_t>(n_groups) * n_rt64 * 4096u;
+          const uint64_t ncol = is1x1 ? 2u : 1u;
+          vtcm += static_cast<uint64_t>(n_kt) * 32u * ncol * 32u * 4u;
+          vtcm += static_cast<uint64_t>(n_kt) * ncol * 1024u;
+          vtcm += static_cast<uint64_t>(ncol) * n_groups * (128u + 512u);
+          vtcm += static_cast<uint64_t>(n_groups) * n_rt64 * ncol * 4096u;
           if (!is1x1) {
             const int64_t W = in0->orig_shape[3];
             const int64_t OW = d.odims[3];

@@ -457,6 +457,9 @@ int main(void) {
     failures += run_conv(h, 8, 16, 15, 15, 3, 3, 2, 2, 1);
     failures += run_conv(h, 8, 16, 12, 12, 5, 5, 1, 1, 0);
     failures += run_conv(h, 3, 32, 32, 32, 3, 3, 2, 2, 1);
+    failures += run_conv(h, 64, 96, 14, 14, 1, 1, 1, 1, 0);
+    failures += run_conv(h, 64, 144, 8, 8, 1, 1, 1, 1, 0);
+    failures += run_conv(h, 32, 96, 14, 14, 3, 3, 1, 1, 1);
     failures += run_conv4(h, 32, 24, 7, 7, 1, 1, 1, 1, 0);
     failures += run_conv4(h, 8, 16, 8, 8, 3, 3, 1, 1, 1);
     failures += run_conv4(h, 8, 16, 15, 15, 3, 3, 2, 2, 1);

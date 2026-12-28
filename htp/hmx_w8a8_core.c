@@ -258,70 +258,132 @@ void openhex_w8a8_expand_w4_tiles(uint8_t *u8_tiles, const uint8_t *packed_tiles
     asm volatile("syncht" ::: "memory");
 }
 
+static inline void w8a8_quant_tile_vec(uint8_t *tile, const float *im2col_k,
+                                       uint32_t row_stride, uint32_t lane_off,
+                                       uint32_t global_kt, uint32_t n_kt,
+                                       HVX_Vector v_inv, HVX_Vector vone,
+                                       HVX_Vector v255, HVX_Vector v128,
+                                       HVX_Vector *vsum, HVX_Vector *vl1) {
+    (void) n_kt;
+    for (uint32_t p = 0; p < 8u; ++p) {
+        HVX_Vector b[4];
+        HVX_Vector q[4];
+        for (uint32_t j = 0; j < 4u; ++j) {
+            const uint32_t k = global_kt * 32u + p * 4u + j;
+            const HVX_Vector v = *((const HVX_Vector *) (im2col_k + (size_t) k * row_stride + lane_off));
+            HVX_Vector y = hmx_qf32_to_i32_zp128(Q6_Vqf32_vmpy_VsfVsf(v, v_inv));
+            y = Q6_Vw_vmin_VwVw(Q6_Vw_vmax_VwVw(y, vone), v255);
+            q[j] = Q6_Vw_vsub_VwVw(y, v128);
+            b[j] = Q6_V_vxor_VV(y, v128);
+        }
+        HVX_Vector w01 = Q6_V_vor_VV(b[0], Q6_Vw_vasl_VwR(b[1], 8));
+        HVX_Vector w23 = Q6_V_vor_VV(Q6_Vw_vasl_VwR(b[2], 16), Q6_Vw_vasl_VwR(b[3], 24));
+        *((HVX_Vector *) (tile + p * 128u)) = Q6_V_vor_VV(w01, w23);
+        for (uint32_t j = 0; j < 4u; ++j) {
+            *vsum = Q6_Vw_vadd_VwVw(*vsum, q[j]);
+            *vl1 = Q6_Vw_vadd_VwVw(*vl1, Q6_Vw_vabs_Vw(q[j]));
+        }
+    }
+}
+
+static inline void w8a8_group_scales(const float *im2col_k, uint32_t row_stride,
+                                     uint32_t lane_off, uint32_t k_start,
+                                     uint32_t k_end, float *scale,
+                                     float *inv, HVX_Vector *vscale,
+                                     HVX_Vector *vinv) {
+    HVX_Vector vmax = Q6_V_vzero();
+    for (uint32_t k = k_start; k < k_end; ++k) {
+        const HVX_Vector v = *((const HVX_Vector *) (im2col_k + (size_t) k * row_stride + lane_off));
+        vmax = Q6_Vsf_vmax_VsfVsf(vmax, hvx_vec_abs_f32(v));
+    }
+    float maxv[32] __attribute__((aligned(128)));
+    *((HVX_Vector *) maxv) = vmax;
+    for (uint32_t l = 0; l < 32u; ++l) {
+        const bool nz = maxv[l] > 1e-30f;
+        scale[l] = nz ? (maxv[l] / 127.0f) : 0.0f;
+        inv[l] = nz ? (127.0f / maxv[l]) : 0.0f;
+    }
+    *vscale = *((const HVX_Vector *) scale);
+    *vinv = *((const HVX_Vector *) inv);
+}
+
 void openhex_w8a8_quantize_im2col_k32(uint8_t *wt_tiles, float *wt_scales,
                                       uint8_t *wt_bias, const float *im2col_k,
                                       uint32_t K) {
     const uint32_t n_kt = w8a8_ceil_div(K, 32u);
-    const uint32_t n_groups = w8a8_ceil_div(n_kt, HTP_MM_HMX_W8A8_KGROUP_TILES);
-    uint8_t tile[1024] __attribute__((aligned(128)));
-    float vs[32] __attribute__((aligned(128)));
-    uint32_t vsum[32] __attribute__((aligned(128)));
-    uint32_t vl1[32] __attribute__((aligned(128)));
+    const uint32_t n_groups = w8a8_ceil_div(n_kt, 64u);
+    const HVX_Vector vone = Q6_V_vsplat_R(1);
+    const HVX_Vector v255 = Q6_V_vsplat_R(255);
+    const HVX_Vector v128 = Q6_V_vsplat_R(128);
+    const HVX_Vector zero = Q6_V_vzero();
+    float scale[32] __attribute__((aligned(128)));
+    float inv[32] __attribute__((aligned(128)));
     HVX_Vector bias_out[4] __attribute__((aligned(128)));
 
     for (uint32_t g = 0; g < n_groups; ++g) {
-        const uint32_t k_start = g * HTP_MM_HMX_W8A8_KGROUP;
-        uint32_t k_end = (g + 1u) * HTP_MM_HMX_W8A8_KGROUP;
+        const uint32_t k_start = g * 2048u;
+        uint32_t k_end = (g + 1u) * 2048u;
         if (k_end > K) k_end = K;
-        const uint32_t kt_start = g * HTP_MM_HMX_W8A8_KGROUP_TILES;
+        const uint32_t kt_start = g * 64u;
         uint32_t kt_count = n_kt - kt_start;
-        if (kt_count > HTP_MM_HMX_W8A8_KGROUP_TILES) kt_count = HTP_MM_HMX_W8A8_KGROUP_TILES;
-        HVX_Vector vmax_vec = Q6_V_vzero();
-        for (uint32_t k = k_start; k < k_end; ++k) {
-            const HVX_Vector v = *((const HVX_Vector *) (im2col_k + (size_t) k * 32u));
-            vmax_vec = Q6_Vsf_vmax_VsfVsf(vmax_vec, hvx_vec_abs_f32(v));
-        }
-        float maxv[32] __attribute__((aligned(128)));
-        *((HVX_Vector *) maxv) = vmax_vec;
-        float scale[32];
-        float inv[32];
-        for (uint32_t l = 0; l < 32u; ++l) {
-            scale[l] = (maxv[l] > 1e-30f) ? (maxv[l] / 127.0f) : 0.0f;
-            inv[l] = (maxv[l] > 1e-30f) ? (127.0f / maxv[l]) : 0.0f;
-            vs[l] = scale[l];
-            vsum[l] = 0;
-            vl1[l] = 0;
-        }
+        if (kt_count > 64u) kt_count = 64u;
+        HVX_Vector vscale, vinv;
+        w8a8_group_scales(im2col_k, 32u, 0u, k_start, k_end, scale, inv, &vscale, &vinv);
+        HVX_Vector vsum = zero, vl1 = zero;
         for (uint32_t kt = 0; kt < kt_count; ++kt) {
             const uint32_t global_kt = kt_start + kt;
-            memset(tile, 0, sizeof(tile));
-            for (uint32_t p = 0; p < 8u; ++p) {
-                for (uint32_t j = 0; j < 4u; ++j) {
-                    const uint32_t k = global_kt * 32u + p * 4u + j;
-                    if (k >= K) continue;
-                    const float *row = im2col_k + (size_t) k * 32u;
-                    for (uint32_t l = 0; l < 32u; ++l) {
-                        int32_t q = 0;
-                        if (inv[l] > 0.0f) {
-                            const float v = row[l] * inv[l];
-                            q = (int32_t) (v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
-                            if (q > 127) q = 127;
-                            if (q < -127) q = -127;
-                        }
-                        tile[p * 128u + l * 4u + j] = (uint8_t) (int8_t) q;
-                        vsum[l] += (uint32_t) q;
-                        vl1[l] += (uint32_t) (q < 0 ? -q : q);
-                    }
-                }
-            }
-            store_tile1024(wt_tiles + (size_t) global_kt * 1024u, tile);
+            w8a8_quant_tile_vec(wt_tiles + (size_t) global_kt * 1024u, im2col_k, 32u, 0u,
+                                global_kt, n_kt, vinv, vone, v255, v128, &vsum, &vl1);
         }
-        float *dst_scales = wt_scales + (size_t) g * 32u;
+        hmx_w8a8_emit_scales_and_bias(vscale, 1.0f, vsum, vl1,
+                                      wt_scales + (size_t) g * 32u, bias_out);
         HVX_Vector *dst_bias = (HVX_Vector *) (wt_bias + (size_t) g * 512u);
-        hmx_w8a8_emit_scales_and_bias(*(const HVX_Vector *) vs, 1.0f,
-                                      *(const HVX_Vector *) vsum, *(const HVX_Vector *) vl1,
-                                      dst_scales, bias_out);
         for (int i = 0; i < 4; ++i) dst_bias[i] = bias_out[i];
+    }
+    asm volatile("syncht" ::: "memory");
+}
+
+void openhex_w8a8_quantize_im2col_k64(uint8_t *wt_tiles, float *wt_scales,
+                                      uint8_t *wt_bias, const float *im2col_k,
+                                      uint32_t K) {
+    const uint32_t n_kt = w8a8_ceil_div(K, 32u);
+    const uint32_t n_groups = w8a8_ceil_div(n_kt, 64u);
+    const HVX_Vector vone = Q6_V_vsplat_R(1);
+    const HVX_Vector v255 = Q6_V_vsplat_R(255);
+    const HVX_Vector v128 = Q6_V_vsplat_R(128);
+    const HVX_Vector zero = Q6_V_vzero();
+    float scale[2][32] __attribute__((aligned(128)));
+    float inv[2][32] __attribute__((aligned(128)));
+    HVX_Vector bias_out[2][4] __attribute__((aligned(128)));
+
+    for (uint32_t g = 0; g < n_groups; ++g) {
+        const uint32_t k_start = g * 2048u;
+        uint32_t k_end = (g + 1u) * 2048u;
+        if (k_end > K) k_end = K;
+        const uint32_t kt_start = g * 64u;
+        uint32_t kt_count = n_kt - kt_start;
+        if (kt_count > 64u) kt_count = 64u;
+        HVX_Vector vscale[2], vinv[2];
+        for (uint32_t ct = 0; ct < 2u; ++ct) {
+            w8a8_group_scales(im2col_k, 64u, ct * 32u, k_start, k_end,
+                              scale[ct], inv[ct], &vscale[ct], &vinv[ct]);
+        }
+        HVX_Vector vsum[2] = {zero, zero}, vl1[2] = {zero, zero};
+        for (uint32_t kt = 0; kt < kt_count; ++kt) {
+            const uint32_t global_kt = kt_start + kt;
+            for (uint32_t ct = 0; ct < 2u; ++ct) {
+                w8a8_quant_tile_vec(wt_tiles + (size_t) global_kt * 2048u + ct * 1024u,
+                                    im2col_k, 64u, ct * 32u, global_kt, n_kt,
+                                    vinv[ct], vone, v255, v128, &vsum[ct], &vl1[ct]);
+            }
+        }
+        for (uint32_t ct = 0; ct < 2u; ++ct) {
+            const size_t u = (size_t) ct * n_groups + g;
+            hmx_w8a8_emit_scales_and_bias(vscale[ct], 1.0f, vsum[ct], vl1[ct],
+                                          wt_scales + u * 32u, bias_out[ct]);
+            HVX_Vector *dst_bias = (HVX_Vector *) (wt_bias + u * 512u);
+            for (int i = 0; i < 4; ++i) dst_bias[i] = bias_out[ct][i];
+        }
     }
     asm volatile("syncht" ::: "memory");
 }

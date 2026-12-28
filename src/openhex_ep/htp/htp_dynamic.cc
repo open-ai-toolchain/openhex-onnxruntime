@@ -1,6 +1,7 @@
 // Runtime plan construction and execution for graphs with dynamic shapes.
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_set>
 
@@ -58,6 +59,43 @@ bool BroadcastShape(const std::vector<int64_t>& a, const std::vector<int64_t>& b
   return true;
 }
 
+bool DynHmxDisabled(const std::string& name) {
+  if (std::getenv("OPENHEX_HTP_NO_HMX") || std::getenv("OPENHEX_HTP_NO_HMX_CONV")) return true;
+  const char* only = std::getenv("OPENHEX_HTP_HMX_ONLY");
+  if (only && *only) {
+    std::string list(only), tok;
+    bool match = false;
+    size_t pos = 0;
+    while (pos <= list.size()) {
+      size_t comma = list.find(',', pos);
+      if (comma == std::string::npos) comma = list.size();
+      tok = list.substr(pos, comma - pos);
+      if (!tok.empty()) {
+        if (tok[0] == '=') { if (name == tok.substr(1)) { match = true; break; } }
+        else if (name.find(tok) != std::string::npos) { match = true; break; }
+      }
+      pos = comma + 1;
+    }
+    if (!match) return true;
+  }
+  const char* skip = std::getenv("OPENHEX_HTP_HMX_SKIP");
+  if (skip && *skip) {
+    std::string list(skip), tok;
+    size_t pos = 0;
+    while (pos <= list.size()) {
+      size_t comma = list.find(',', pos);
+      if (comma == std::string::npos) comma = list.size();
+      tok = list.substr(pos, comma - pos);
+      if (!tok.empty()) {
+        if (tok[0] == '=') { if (name == tok.substr(1)) return true; }
+        else if (name.find(tok) != std::string::npos) return true;
+      }
+      pos = comma + 1;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 bool BuildPlanFromTemplate(const HtpGraphTemplate& tpl,
@@ -99,6 +137,11 @@ bool BuildPlanFromTemplate(const HtpGraphTemplate& tpl,
   for (const auto& tn : tpl.nodes) {
     openhex_htp_desc_t desc = tn.desc;
     std::vector<int64_t> out_shape;
+    bool conv_hmx = false;
+    std::string conv_packed;
+    uint64_t conv_wt_bytes = 0;
+    uint64_t conv_w_bytes = 0;
+    int64_t conv_hmx_m = 0, conv_hmx_k = 0;
 
     switch (desc.op) {
       case OPENHEX_HTP_OP_COPY_F32:
@@ -188,6 +231,59 @@ bool BuildPlanFromTemplate(const HtpGraphTemplate& tpl,
         SetDims(desc.idims, x4);
         SetDims(desc.kdims, w4);
         SetDims(desc.odims, o4);
+        // Dynamic-shape graphs (e.g. SSD) can still use HMX conv when the
+        // concrete runtime shapes are known at plan-build time.
+        if (!DynHmxDisabled(tn.name) && N == 1 && groups == 1 && CinG == Cin &&
+            dh == 1 && dw == 1 && (sw == 1 || sw == 2) && OH > 0 && OW > 0) {
+          auto wit = plan.tensors.find(tn.ptr_names[1]);
+          bool ok = wit != plan.tensors.end() && wit->second.is_initializer &&
+                    wit->second.is_float && wit->second.orig_shape.size() == 4;
+          if (ok && !tn.ptr_names[2].empty()) {
+            auto bit = plan.tensors.find(tn.ptr_names[2]);
+            ok = bit != plan.tensors.end() && bit->second.is_initializer &&
+                 bit->second.is_float &&
+                 bit->second.numel == static_cast<size_t>(Cout);
+          }
+          int64_t K = CinG * KH * KW;
+          if (ok && K > 0 && K <= 8192 && out_shape.size() == 4) {
+            const uint64_t n_rt = static_cast<uint64_t>((Cout + 31) / 32);
+            const uint64_t n_kt = static_cast<uint64_t>((K + 31) / 32);
+            uint64_t wt = n_rt * n_kt * 2048u;
+            bool fits = false;
+            if (KH == 1 && KW == 1 && sh == 1 && sw == 1 && desc.attrs[3] == 0 &&
+                desc.attrs[4] == 0) {
+              uint64_t per = (n_kt + n_rt) * 2048u;
+              fits = wt + 2048u + per <= 7u * 1024u * 1024u;
+            } else {
+              uint64_t rows = static_cast<uint64_t>(Cin) * static_cast<uint64_t>(KH);
+              uint64_t need = 64u + static_cast<uint64_t>(W);
+              uint64_t need2 = 64u +
+                  static_cast<uint64_t>((OW - 1) * sw + (KW - 1) -
+                                        desc.attrs[4] + (sw == 2 ? 64 : 32) + 1);
+              if (need2 > need) need = need2;
+              uint64_t row_stride = (need + 31u) & ~31u;
+              uint64_t scratch = (rows * row_stride * 4u + 2047u) & ~2047u;
+              uint64_t ncol = static_cast<uint64_t>((OW + 31) / 32);
+              uint64_t b = ncol * n_kt * 2048u;
+              uint64_t o = n_rt * ncol * 2048u;
+              fits = 2048u + wt + scratch + b + o <= 7u * 1024u * 1024u;
+            }
+            if (fits) {
+              conv_hmx = true;
+              conv_wt_bytes = wt;
+              conv_w_bytes = wit->second.numel * sizeof(float);
+              conv_hmx_m = Cout;
+              conv_hmx_k = K;
+              conv_packed = tn.name + "__hmx_conv_a";
+              while (plan.tensors.count(conv_packed)) conv_packed += "_";
+              HtpTensorPlan pt;
+              pt.raw_bytes = static_cast<size_t>(wt);
+              pt.shape4 = {1, 1, 1, 1};
+              plan.tensors.emplace(conv_packed, std::move(pt));
+              desc.op = OPENHEX_HTP_OP_CONV2D_HMX_F16;
+            }
+          }
+        }
         break;
       }
       case OPENHEX_HTP_OP_MAXPOOL_F32:
@@ -311,6 +407,22 @@ bool BuildPlanFromTemplate(const HtpGraphTemplate& tpl,
     np.out_name = tn.out_name;
     np.desc = desc;
     np.ptr_names = tn.ptr_names;
+    if (conv_hmx) {
+      np.ptr_names[1] = conv_packed;
+      HtpPrepackPlan pp;
+      std::memset(&pp.desc, 0, sizeof(pp.desc));
+      pp.desc.op = OPENHEX_HTP_OP_HMX_PACK_ACT_F32;
+      pp.desc.ndim = OPENHEX_HTP_MAX_DIMS;
+      pp.desc.attrs[0] = conv_hmx_m;
+      pp.desc.attrs[1] = conv_hmx_k;
+      pp.ptr_names[0] = tn.ptr_names[1];
+      pp.ptr_bytes[0] = conv_w_bytes;
+      pp.ptr_flags[0] = OPENHEX_HTP_PTR_WEIGHT;
+      pp.ptr_names[1] = conv_packed;
+      pp.ptr_bytes[1] = conv_wt_bytes;
+      pp.ptr_flags[1] = OPENHEX_HTP_PTR_OUT;
+      plan.prepack_nodes.push_back(std::move(pp));
+    }
     plan.nodes.push_back(std::move(np));
   }
 
@@ -330,7 +442,8 @@ bool BuildPlanFromTemplate(const HtpGraphTemplate& tpl,
       if (pname.empty()) continue;
       auto tit = plan.tensors.find(pname);
       if (tit == plan.tensors.end()) return false;
-      np.ptr_bytes[slot] = tit->second.numel * sizeof(float);
+      np.ptr_bytes[slot] = tit->second.raw_bytes ? tit->second.raw_bytes
+                                                 : tit->second.numel * sizeof(float);
       uint64_t flags = 0;
       if (pname == np.out_name) {
         flags |= OPENHEX_HTP_PTR_OUT;

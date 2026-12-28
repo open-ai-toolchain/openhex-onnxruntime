@@ -154,7 +154,7 @@ void HtpSession::FreeArena() {
 bool HtpSession::Reserve(size_t bytes, size_t* offset) {
   if (!open_ || !offset) return false;
   if (arena_used_ < kDescReserveBytes) arena_used_ = kDescReserveBytes;
-  size_t start = (arena_used_ + 63) & ~static_cast<size_t>(63);
+  size_t start = (arena_used_ + 255) & ~static_cast<size_t>(255);
   size_t required = start + bytes;
   if (required > arena_.size) {
     size_t cap = arena_.size ? arena_.size : (1u << 20);

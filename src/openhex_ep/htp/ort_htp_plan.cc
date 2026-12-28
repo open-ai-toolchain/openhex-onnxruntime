@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -23,6 +24,49 @@ using ONNX_NAMESPACE::AttributeProto;
 using ONNX_NAMESPACE::TensorProto;
 
 using Shape4 = std::array<int64_t, OPENHEX_HTP_MAX_DIMS>;
+
+bool HmxDisabled() {
+  static const bool disabled = std::getenv("OPENHEX_HTP_NO_HMX") != nullptr;
+  return disabled;
+}
+
+bool HmxConvDisabled() {
+  static const bool disabled = std::getenv("OPENHEX_HTP_NO_HMX_CONV") != nullptr;
+  return disabled;
+}
+
+bool HmxGemmDisabled() {
+  static const bool disabled = std::getenv("OPENHEX_HTP_NO_HMX_GEMM") != nullptr;
+  return disabled;
+}
+
+bool NameInEnvList(const char* env_name, const std::string& name) {
+  const char* v = std::getenv(env_name);
+  if (!v || !*v) return false;
+  std::string list(v);
+  size_t pos = 0;
+  while (pos <= list.size()) {
+    size_t comma = list.find(',', pos);
+    if (comma == std::string::npos) comma = list.size();
+    std::string tok = list.substr(pos, comma - pos);
+    if (!tok.empty()) {
+      if (tok[0] == '=') {
+        if (name == tok.substr(1)) return true;
+      } else if (name.find(tok) != std::string::npos) {
+        return true;
+      }
+    }
+    pos = comma + 1;
+  }
+  return false;
+}
+
+bool HmxConvSkipped(const std::string& name) {
+  if (NameInEnvList("OPENHEX_HTP_HMX_SKIP", name)) return true;
+  const char* only = std::getenv("OPENHEX_HTP_HMX_ONLY");
+  if (only && *only && !NameInEnvList("OPENHEX_HTP_HMX_ONLY", name)) return true;
+  return false;
+}
 
 bool IsSupportedFloatOp(const std::string& op) {
   static const char* kOps[] = {
@@ -329,6 +373,15 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
     SetDims(d.odims, Pad4(out_orig));
 
     auto ptr = [&](int slot, const std::string& name) { np.ptr_names[slot] = name; };
+    auto add_packed = [&](const std::string& base, size_t bytes) -> std::string {
+      std::string nm = base;
+      while (plan->tensors.count(nm)) nm += "_";
+      HtpTensorPlan pt;
+      pt.raw_bytes = bytes;
+      pt.shape4 = {1, 1, 1, 1};
+      plan->tensors.emplace(nm, pt);
+      return nm;
+    };
     HtpTensorPlan* in0 = ensure_input(0);
 
     if (op == "Reshape" || op == "Flatten" || op == "Squeeze" || op == "Unsqueeze" ||
@@ -402,7 +455,6 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
     } else if (op == "Conv") {
       HtpTensorPlan* w = ensure_input(1);
       if (!in0 || !w || !in0->is_float || !w->is_float) return nullptr;
-      d.op = OPENHEX_HTP_OP_CONV2D_F32;
       SetDims(d.idims, in0->shape4);
       SetDims(d.kdims, w->shape4);
       d.attrs[0] = AttrInt(*node, "group", 1);
@@ -439,13 +491,62 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
           d.attrs[4] = total_w - d.attrs[6];
         }
       }
-      ptr(0, input_name(0));
-      ptr(1, input_name(1));
+      HtpTensorPlan* conv_bias = nullptr;
       if (ins.size() > 2 && ins[2] && ins[2]->Exists()) {
-        if (!EnsureTensor(*plan, graph, ins[2]->Name())) return nullptr;
-        ptr(2, input_name(2));
+        conv_bias = EnsureTensor(*plan, graph, ins[2]->Name());
+        if (!conv_bias) return nullptr;
       }
-      ptr(3, out_name);
+      bool hmx = false;
+      int64_t Cout = 0, K = 0;
+      if (!HmxDisabled() && !HmxConvDisabled() && !HmxConvSkipped(node->Name()) &&
+          w->is_initializer && w->orig_shape.size() == 4 &&
+          in0->orig_shape.size() == 4 && out_orig.size() == 4 && d.attrs[0] == 1) {
+        Cout = w->orig_shape[0];
+        int64_t cin = in0->orig_shape[1];
+        int64_t kh = w->orig_shape[2], kw = w->orig_shape[3];
+        K = cin * kh * kw;
+        hmx = (in0->orig_shape[0] == 1 && out_orig[0] == 1 && out_orig[1] == Cout &&
+               w->orig_shape[1] == cin && Cout > 0 && K > 0 && K <= 8192 &&
+               d.attrs[7] == 1 && d.attrs[8] == 1 &&
+               (d.attrs[1] > 0) && (d.attrs[2] == 1 || d.attrs[2] == 2));
+        if (hmx && conv_bias) {
+          hmx = conv_bias->is_initializer && conv_bias->is_float &&
+                conv_bias->numel == static_cast<size_t>(Cout);
+        }
+        if (hmx) {
+          size_t wt_bytes = static_cast<size_t>((Cout + 31) / 32) * ((K + 31) / 32) * 2048;
+          size_t per_tile = static_cast<size_t>(((K + 31) / 32) + ((Cout + 31) / 32)) * 2048;
+          if (wt_bytes + 2048 + per_tile > 7u * 1024 * 1024) hmx = false;
+        }
+      }
+      if (hmx) {
+        d.op = OPENHEX_HTP_OP_CONV2D_HMX_F16;
+        const size_t wt_bytes = static_cast<size_t>((Cout + 31) / 32) * ((K + 31) / 32) * 2048;
+        std::string packed = add_packed(node->Name() + "__hmx_conv_a", wt_bytes);
+        ptr(0, input_name(0));
+        ptr(1, packed);
+        if (conv_bias) ptr(2, input_name(2));
+        ptr(3, out_name);
+        HtpPrepackPlan pp;
+        std::memset(&pp.desc, 0, sizeof(pp.desc));
+        pp.desc.op = OPENHEX_HTP_OP_HMX_PACK_ACT_F32;
+        pp.desc.ndim = OPENHEX_HTP_MAX_DIMS;
+        pp.desc.attrs[0] = Cout;
+        pp.desc.attrs[1] = K;
+        pp.ptr_names[0] = input_name(1);
+        pp.ptr_bytes[0] = static_cast<uint64_t>(w->numel) * sizeof(float);
+        pp.ptr_flags[0] = OPENHEX_HTP_PTR_WEIGHT;
+        pp.ptr_names[1] = packed;
+        pp.ptr_bytes[1] = wt_bytes;
+        pp.ptr_flags[1] = OPENHEX_HTP_PTR_OUT;
+        plan->prepack_nodes.push_back(pp);
+      } else {
+        d.op = OPENHEX_HTP_OP_CONV2D_F32;
+        ptr(0, input_name(0));
+        ptr(1, input_name(1));
+        if (conv_bias) ptr(2, input_name(2));
+        ptr(3, out_name);
+      }
     } else if (op == "MaxPool" || op == "AveragePool") {
       d.op = (op == "MaxPool") ? OPENHEX_HTP_OP_MAXPOOL_F32 : OPENHEX_HTP_OP_AVGPOOL_F32;
       SetDims(d.idims, in0->shape4);
@@ -481,20 +582,72 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
     } else if (op == "Gemm") {
       HtpTensorPlan* b = ensure_input(1);
       if (!in0 || !b || !in0->is_float || !b->is_float) return nullptr;
-      d.op = OPENHEX_HTP_OP_GEMM_F32;
-      SetDims(d.idims, in0->shape4);
-      SetDims(d.kdims, b->shape4);
-      d.attrs[0] = AttrInt(*node, "transB", 0);
-      (void)AttrInt(*node, "transA", 0);
-      d.fattr[0] = AttrFloat(*node, "alpha", 1.0f);
-      d.fattr[1] = AttrFloat(*node, "beta", 1.0f);
-      ptr(0, input_name(0));
-      ptr(1, input_name(1));
+      int64_t transB = AttrInt(*node, "transB", 0);
+      int64_t transA = AttrInt(*node, "transA", 0);
+      float alpha = AttrFloat(*node, "alpha", 1.0f);
+      float beta = AttrFloat(*node, "beta", 1.0f);
+      HtpTensorPlan* gemm_bias = nullptr;
       if (ins.size() > 2 && ins[2] && ins[2]->Exists()) {
-        if (!EnsureTensor(*plan, graph, ins[2]->Name())) return nullptr;
-        ptr(2, input_name(2));
+        gemm_bias = EnsureTensor(*plan, graph, ins[2]->Name());
+        if (!gemm_bias) return nullptr;
       }
-      ptr(3, out_name);
+      bool hmx = false;
+      int64_t M = 0, N = 0, K = 0;
+      if (!HmxDisabled() && !HmxGemmDisabled() && transA == 0 && transB == 1 && alpha == 1.0f && beta == 1.0f &&
+          b->is_initializer && b->orig_shape.size() == 2 && in0->orig_shape.size() == 2 &&
+          out_orig.size() == 2) {
+        M = in0->orig_shape[0];
+        K = in0->orig_shape[1];
+        N = b->orig_shape[0];
+        hmx = (b->orig_shape[1] == K && M > 0 && N > 0 && K > 0 &&
+               out_orig[0] == M && out_orig[1] == N);
+        if (hmx && gemm_bias) {
+          hmx = gemm_bias->is_initializer && gemm_bias->is_float &&
+                gemm_bias->numel == static_cast<size_t>(N);
+        }
+        if (hmx) {
+          size_t wt_bytes = static_cast<size_t>((N + 31) / 32) * ((K + 31) / 32) * 2048;
+          size_t per_row_tile =
+              static_cast<size_t>(((K + 31) / 32) + ((N + 31) / 32)) * 2048;
+          if (wt_bytes + 2048 + per_row_tile > 7u * 1024 * 1024) hmx = false;
+        }
+      }
+      if (hmx) {
+        d.op = OPENHEX_HTP_OP_GEMM_HMX_F16;
+        d.attrs[0] = M;
+        d.attrs[1] = N;
+        d.attrs[2] = K;
+        const size_t wt_bytes = static_cast<size_t>((N + 31) / 32) * ((K + 31) / 32) * 2048;
+        std::string packed = add_packed(node->Name() + "__hmx_gemm_w", wt_bytes);
+        ptr(0, input_name(0));
+        ptr(1, packed);
+        if (gemm_bias) ptr(2, input_name(2));
+        ptr(3, out_name);
+        HtpPrepackPlan pp;
+        std::memset(&pp.desc, 0, sizeof(pp.desc));
+        pp.desc.op = OPENHEX_HTP_OP_HMX_PACK_W_F16;
+        pp.desc.ndim = OPENHEX_HTP_MAX_DIMS;
+        pp.desc.attrs[0] = N;
+        pp.desc.attrs[1] = K;
+        pp.ptr_names[0] = input_name(1);
+        pp.ptr_bytes[0] = static_cast<uint64_t>(b->numel) * sizeof(float);
+        pp.ptr_flags[0] = OPENHEX_HTP_PTR_WEIGHT;
+        pp.ptr_names[1] = packed;
+        pp.ptr_bytes[1] = wt_bytes;
+        pp.ptr_flags[1] = OPENHEX_HTP_PTR_OUT;
+        plan->prepack_nodes.push_back(pp);
+      } else {
+        d.op = OPENHEX_HTP_OP_GEMM_F32;
+        SetDims(d.idims, in0->shape4);
+        SetDims(d.kdims, b->shape4);
+        d.attrs[0] = transB;
+        d.fattr[0] = alpha;
+        d.fattr[1] = beta;
+        ptr(0, input_name(0));
+        ptr(1, input_name(1));
+        if (gemm_bias) ptr(2, input_name(2));
+        ptr(3, out_name);
+      }
     } else if (op == "BatchNormalization") {
       if (ins.size() < 5) return nullptr;
       for (size_t k = 0; k < 5; ++k) {
@@ -552,7 +705,8 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       if (pname.empty()) continue;
       auto tit = plan->tensors.find(pname);
       if (tit == plan->tensors.end()) return nullptr;
-      np.ptr_bytes[slot] = tit->second.numel * sizeof(float);
+      np.ptr_bytes[slot] = tit->second.raw_bytes ? tit->second.raw_bytes
+                                                   : tit->second.numel * sizeof(float);
       uint64_t flags = 0;
       if (pname == np.out_name) {
         flags |= OPENHEX_HTP_PTR_OUT;

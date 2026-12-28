@@ -5,19 +5,39 @@
 
 // HMX FP16 32x32 tile GEMM primitives (extracted from llama.cpp ggml-hexagon/htp, MIT).
 
-// fp32 [N][K] -> fp16 HMX weight tiles ([K][N] layout for HMX). N, K multiples of 32.
+// fp32 [N][K] -> fp16 HMX weight tiles. N, K zero-padded to multiples of 32.
 void openhex_hmx_pack_f32_weight_to_fp16_tiles(__fp16 *tiles, const float *w, uint32_t N, uint32_t K);
 
-// fp32 [M][K] -> fp16 activation tiles (row-major 32x32 blocks). M, K multiples of 32.
+// fp32 [M][K] -> fp16 activation tiles. M, K zero-padded to multiples of 32.
 void openhex_hmx_pack_f32_act_to_fp16_tiles(__fp16 *tiles, const float *a, uint32_t M, uint32_t K);
 
-// HMX tile GEMM: out[M][N] = act[M][K] x weight[K][N] (+ bias via scales).
+// HMX tile GEMM: out[M][N] = act[M][K] x weight[K][N] (+ bias/scale via scales).
 void openhex_hmx_gemm_fp16(__fp16 *output, const __fp16 *activation, const __fp16 *weight,
                            const __fp16 *scales, uint32_t n_row_tiles, uint32_t n_col_tiles,
                            uint32_t n_dot_tiles);
 
-// fp16 32x32 tiles -> fp32 [M][N] row-major. M, N multiples of 32.
+// fp16 HMX output tiles -> fp32 [M][N] row-major (M, N multiples of 32).
 void openhex_hmx_unpack_f16_out_to_f32(float *out, const __fp16 *tiles, uint32_t M, uint32_t N);
+
+// Generic fp16 HMX output tiles -> fp32 [M_valid][N_valid] with row stride dst_ld.
+// Output block is written starting at column col_offset (tile column 0 -> col_offset).
+// Optional per-row or per-column fp32 bias (added in fp32 after HF conversion).
+void openhex_hmx_unpack_tiles_f32(float *out, const __fp16 *tiles,
+                                  uint32_t M_valid, uint32_t N_valid, uint32_t N_padded,
+                                  uint32_t dst_ld, uint32_t col_offset,
+                                  const float *row_bias, const float *col_bias);
+
+// Direct im2col into HMX weight-tile layout: x NCHW [Cin][H][W] -> tiles for
+// output spatial rows [spatial_start, spatial_start+chunk_n) x K_padded cols.
+void openhex_hmx_im2col_to_weight_tiles(__fp16 *tiles, const float *x,
+                                        uint32_t Cin, uint32_t H, uint32_t W,
+                                        uint32_t KH, uint32_t KW,
+                                        uint32_t OH, uint32_t OW,
+                                        uint32_t sh, uint32_t sw,
+                                        uint32_t pad_t, uint32_t pad_l,
+                                        uint32_t dh, uint32_t dw,
+                                        uint32_t spatial_start, uint32_t chunk_n,
+                                        uint32_t K_padded);
 
 // 256-byte aligned HMX scales area: scale=1.0, bias=0 (identity).
 void openhex_hmx_init_identity_scales(__fp16 *scales);

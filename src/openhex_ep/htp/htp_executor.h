@@ -24,6 +24,7 @@ struct HtpTensorPlan {
   bool is_initializer = false;
   std::vector<uint8_t> init_data;    // float32 raw bytes for float initializers
   size_t numel = 0;
+  size_t raw_bytes = 0;  // non-zero for packed fp16 HMX tile tensors (not fp32)
 };
 
 struct HtpNodePlan {
@@ -36,7 +37,16 @@ struct HtpNodePlan {
   std::array<uint64_t, 8> ptr_flags{};
 };
 
+// One-time weight prepack (runs on DSP during HtpExecState::Init).
+struct HtpPrepackPlan {
+  openhex_htp_desc_t desc{};
+  std::array<std::string, 8> ptr_names{};
+  std::array<uint64_t, 8> ptr_bytes{};
+  std::array<uint64_t, 8> ptr_flags{};
+};
+
 struct HtpGraphPlan {
+  std::vector<HtpPrepackPlan> prepack_nodes;
   std::vector<HtpNodePlan> nodes;
   std::unordered_map<std::string, HtpTensorPlan> tensors;
   std::vector<std::pair<std::string, int>> runtime_inputs;  // tensor name, fused-node input index

@@ -127,6 +127,26 @@ static int openhex_power_init(void) {
   req.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
   if (HAP_power_set((void *) &g_power_ctx, &req) != AEE_SUCCESS) return -1;
 
+  // Pin bus/core to the max voltage corner and disable DCVS while the
+  // session is active (same idea as llama.cpp's BURST power profile). Without
+  // this the COMPUTE_CLIENT_CLASS default lets the HTP clock drop, making even
+  // scalar FP32 nodes ~2-4x slower than the v0.1 (no apptype) baseline.
+  memset(&req, 0, sizeof(req));
+  req.type = HAP_power_set_DCVS_v3;
+  req.dcvs_v3.set_dcvs_enable = TRUE;
+  req.dcvs_v3.dcvs_enable = FALSE;
+  req.dcvs_v3.set_bus_params = TRUE;
+  req.dcvs_v3.bus_params.min_corner = HAP_DCVS_VCORNER_MAX;
+  req.dcvs_v3.bus_params.max_corner = HAP_DCVS_VCORNER_MAX;
+  req.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_MAX;
+  req.dcvs_v3.set_core_params = TRUE;
+  req.dcvs_v3.core_params.min_corner = HAP_DCVS_VCORNER_MAX;
+  req.dcvs_v3.core_params.max_corner = HAP_DCVS_VCORNER_MAX;
+  req.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_MAX;
+  req.dcvs_v3.set_sleep_disable = TRUE;
+  req.dcvs_v3.sleep_disable = TRUE;
+  HAP_power_set((void *) &g_power_ctx, &req);
+
   memset(&req, 0, sizeof(req));
   req.type = HAP_power_set_HVX;
   req.hvx.power_up = TRUE;
@@ -312,6 +332,99 @@ static void op_softmax(const openhex_htp_desc_t *d) {
   }
 }
 
+// HVX FP32 depthwise 3x3/5x5 conv (stride 1 or 2, dilation 1, batch 1).
+// A zero-padded copy of the channel plane is built once per channel in VTCM;
+// the inner loop is then pure HVX loads + qf32 MACs over 32 output columns.
+#define DW_PAD_OFF 64u
+static inline HVX_Vector dw_load(const float *p, uint32_t sw) {
+  if (sw == 1) return hvx_vmemu(p);
+  const HVX_Vector lo = hvx_vmemu(p);
+  const HVX_Vector hi = hvx_vmemu(p + 32);
+  return Q6_V_lo_W(Q6_W_vdeal_VVR(hi, lo, -4));
+}
+
+static int op_depthwise_conv_hvx(const openhex_htp_desc_t *d) {
+  const int64_t N = d->idims[0], Cin = d->idims[1], H = d->idims[2], W = d->idims[3];
+  const int64_t Cout = d->kdims[0], KH = d->kdims[2], KW = d->kdims[3];
+  const int64_t OH = d->odims[2], OW = d->odims[3];
+  const int64_t groups = d->attrs[0];
+  const uint32_t sh = (uint32_t) d->attrs[1], sw = (uint32_t) d->attrs[2];
+  const uint32_t pt = (uint32_t) d->attrs[3], pl = (uint32_t) d->attrs[4];
+  const uint32_t pb = (uint32_t) d->attrs[5];
+  const uint32_t dh = (uint32_t) d->attrs[7], dw = (uint32_t) d->attrs[8];
+  if (N != 1 || groups != Cin || Cout != Cin || Cin <= 0 || !g_vtcm_base) return 0;
+  if ((sh != 1 && sh != 2) || (sw != 1 && sw != 2)) return 0;
+  if (dh != 1 || dw != 1) return 0;
+  if (KH < 1 || KW < 1 || KH * KW > 16) return 0;
+  if (W <= 0 || OW <= 0 || OH <= 0) return 0;
+  const uint32_t Hpad = (uint32_t) (H + pt + pb);
+  uint32_t need = DW_PAD_OFF + (uint32_t) W;
+  uint32_t need2 = DW_PAD_OFF + (uint32_t) ((OW - 1) * sw + (KW - 1) - (int32_t) pl) +
+                   (sw == 2 ? 64u : 32u) + 1u;
+  if (need2 > need) need = need2;
+  const uint32_t row_stride = (need + 31u) & ~31u;
+  const size_t plane_floats = (size_t) Hpad * row_stride;
+  if (plane_floats * sizeof(float) > g_vtcm_size) return 0;
+
+  float *plane = (float *) g_vtcm_base;
+  const float *x = fptr(d->ptr[0]);
+  const float *wt = fptr(d->ptr[1]);
+  const float *bias = d->ptr[2] ? fptr(d->ptr[2]) : NULL;
+  float *out = fptr_mut(d->ptr[3]);
+  const HVX_Vector zero = Q6_V_vzero();
+  // Zero the whole padded plane once: padding rows/margins stay zero for all
+  // channels, interior rows are fully overwritten by each channel copy.
+  for (size_t i = 0; i < plane_floats; i += 32) *((HVX_Vector *) (plane + i)) = zero;
+
+  for (uint32_t c = 0; c < (uint32_t) Cin; ++c) {
+    const float *xc = x + (size_t) c * H * W;
+    const float *wc = wt + (size_t) c * KH * KW;
+    const float b = bias ? bias[c] : 0.0f;
+    const HVX_Vector vb = hvx_vec_splat_f32(b);
+    float *oc = out + (size_t) c * OH * OW;
+    HVX_Vector wv[16];
+    for (int64_t t = 0; t < KH * KW; ++t) wv[t] = hvx_vec_splat_f32(wc[t]);
+    // Copy this channel's input rows into the padded plane.
+    for (uint32_t ih = 0; ih < (uint32_t) H; ++ih) {
+      const float *src = xc + (size_t) ih * W;
+      float *dst = plane + (size_t) (ih + pt) * row_stride + DW_PAD_OFF;
+      uint32_t i = 0;
+      for (; i + 32 <= (uint32_t) W; i += 32) {
+        hvx_vmem(dst + i) = hvx_vmemu(src + i);
+      }
+      if (i < (uint32_t) W) {
+        const uint32_t rem = (uint32_t) W - i;
+        if (c + 1 < (uint32_t) Cin || ih + 1 < (uint32_t) H) {
+          hvx_vec_store_u(dst + i, rem * 4u, hvx_vmemu(src + i));
+        } else {
+          for (uint32_t j = 0; j < rem; ++j) dst[i + j] = src[i + j];
+        }
+      }
+    }
+    asm volatile("syncht" ::: "memory");
+    for (int64_t oh = 0; oh < OH; ++oh) {
+      float *orow = oc + (size_t) oh * OW;
+      for (int64_t ow0 = 0; ow0 < OW; ow0 += 32) {
+        HVX_Vector acc = zero;
+        for (int64_t kh = 0; kh < KH; ++kh) {
+          const float *prow = plane + (size_t) (oh * sh + kh) * row_stride + DW_PAD_OFF +
+                              (size_t) ow0 * sw;
+          for (int64_t kw = 0; kw < KW; ++kw) {
+            const float *p = prow + kw - (int64_t) pl;
+            const HVX_Vector vx = dw_load(p, sw);
+            acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(vx, wv[kh * KW + kw]));
+          }
+        }
+        HVX_Vector res = hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(acc), vb);
+        const uint32_t n = (uint32_t) ((OW - ow0 < 32) ? (OW - ow0) : 32);
+        hvx_vec_store_u(orow + ow0, n * 4u, res);
+      }
+    }
+    asm volatile("syncht" ::: "memory");
+  }
+  return 1;
+}
+
 static void op_conv2d(const openhex_htp_desc_t *d) {
   int64_t N = d->idims[0], Cin = d->idims[1], H = d->idims[2], W = d->idims[3];
   int64_t Cout = d->kdims[0], CinG = d->kdims[1], KH = d->kdims[2], KW = d->kdims[3];
@@ -326,6 +439,7 @@ static void op_conv2d(const openhex_htp_desc_t *d) {
   const float *restrict wt = fptr(d->ptr[1]);
   const float *bias = d->ptr[2] ? fptr(d->ptr[2]) : NULL;
   float *restrict out = fptr_mut(d->ptr[3]);
+  if (op_depthwise_conv_hvx(d)) return;
 
   if (KH == 1 && KW == 1 && sh == 1 && sw == 1 && pt == 0 && pl == 0 && dh == 1 && dw == 1) {
     // Pointwise 1x1 conv: vectorize over the contiguous spatial plane.
@@ -502,6 +616,252 @@ static void op_concat(const openhex_htp_desc_t *d) {
   }
 }
 
+// Row-wise HVX im2col + HMX FP16 conv for generic kxk/strided/padded convs.
+// For each output row, input rows are copied into a zero-padded scratch area in
+// VTCM; each 128B weight-tile block is then produced with 2 HVX loads
+// (stride-1 or stride-2) + fp16 interleave, and HMX computes one output row.
+#define CONV_PAD_OFF 64u
+#define CONV_MAX_K 8192u
+static struct { uint32_t rowoff; uint32_t kw; } g_conv_taps[CONV_MAX_K] __attribute__((aligned(64)));
+
+static inline HVX_Vector conv_load_sw(const float *p, uint32_t sw) {
+  if (sw == 1) return hvx_vmemu(p);
+  const HVX_Vector lo = hvx_vmemu(p);
+  const HVX_Vector hi = hvx_vmemu(p + 32);
+  return Q6_V_lo_W(Q6_W_vdeal_VVR(hi, lo, -4));
+}
+
+static int op_conv2d_hmx_rowwise(const openhex_htp_desc_t *d) {
+  const int64_t Cin = d->idims[1], H = d->idims[2], W = d->idims[3];
+  const int64_t Cout = d->kdims[0], KH = d->kdims[2], KW = d->kdims[3];
+  const int64_t OH = d->odims[2], OW = d->odims[3];
+  const uint32_t sh = (uint32_t) d->attrs[1], sw = (uint32_t) d->attrs[2];
+  const uint32_t pt = (uint32_t) d->attrs[3], pl = (uint32_t) d->attrs[4];
+  if (sw != 1 && sw != 2) return AEE_EUNSUPPORTEDAPI;
+  const uint32_t K = (uint32_t) (Cin * KH * KW);
+  if (K == 0 || K > CONV_MAX_K) return AEE_EBADPARM;
+  const uint32_t M = (uint32_t) Cout;
+  const uint32_t S = (uint32_t) (OH * OW);
+  const uint32_t M32 = (M + 31u) & ~31u;
+  const uint32_t K32 = (K + 31u) & ~31u;
+  const uint32_t n_rt = M32 / 32u;
+  const uint32_t n_kt = K32 / 32u;
+  const uint32_t n_col_row = ((uint32_t) OW + 31u) / 32u;
+  const uint32_t rows = (uint32_t) (Cin * KH);
+  uint32_t need = CONV_PAD_OFF + (uint32_t) W;
+  uint32_t need2 = CONV_PAD_OFF + (uint32_t) ((OW - 1) * sw + (KW - 1)) + (sw == 2 ? 64u : 32u) + 1u;
+  if (need2 > need) need = need2;
+  const uint32_t row_stride = (need + 31u) & ~31u;
+  const size_t sc_bytes = 2048;
+  const size_t wt_bytes = (size_t) n_rt * n_kt * 2048;
+  const size_t scratch_bytes = (size_t) rows * row_stride * sizeof(float);
+  const size_t scratch_al = (scratch_bytes + 2047u) & ~(size_t) 2047u;
+  const size_t b_bytes = (size_t) n_col_row * n_kt * 2048;
+  const size_t o_bytes = (size_t) n_rt * n_col_row * 2048;
+  if (sc_bytes + wt_bytes + scratch_al + b_bytes + o_bytes > g_vtcm_size) return AEE_EFAILED;
+
+  uint8_t *v_sc = g_vtcm_base;
+  uint8_t *v_A = v_sc + sc_bytes;
+  float *v_rows = (float *) (v_A + wt_bytes);
+  uint8_t *v_B = (uint8_t *) v_rows + scratch_al;
+  uint8_t *v_out = v_B + b_bytes;
+
+  // Fill tap table (k -> padded-row offset, kw). K order is [Cin][KH][KW].
+  uint32_t kk = 0;
+  for (uint32_t ci = 0; ci < (uint32_t) Cin; ++ci)
+    for (uint32_t kh = 0; kh < (uint32_t) KH; ++kh)
+      for (uint32_t kw = 0; kw < (uint32_t) KW; ++kw, ++kk) {
+        g_conv_taps[kk].rowoff = (ci * (uint32_t) KH + kh) * row_stride;
+        g_conv_taps[kk].kw = kw;
+      }
+
+  memcpy(v_A, fptr(d->ptr[1]), wt_bytes);
+  openhex_hmx_init_identity_scales((__fp16 *) v_sc);
+  const float *bias = d->ptr[2] ? fptr(d->ptr[2]) : NULL;
+  const float *x = fptr(d->ptr[0]);
+  float *out = fptr_mut(d->ptr[3]);
+  const HVX_Vector zero = Q6_V_vzero();
+  // Zero scratch once; per output row we overwrite the valid [PAD_OFF, PAD_OFF+W)
+  // segment of each live row, and zero that segment for out-of-range rows.
+  for (size_t i = 0; i < (size_t) rows * row_stride; i += 32) *((HVX_Vector *) (v_rows + i)) = zero;
+  asm volatile("syncht" ::: "memory");
+
+  compute_res_hmx_mutex_t m;
+  int use_lock2 = 0;
+  if (openhex_hmx_lock(&m, &use_lock2) != 0) return AEE_EFAILED;
+  for (uint32_t oh = 0; oh < (uint32_t) OH; ++oh) {
+    // Copy / zero each (ci, kh) input row for this output row.
+    for (uint32_t kh = 0; kh < (uint32_t) KH; ++kh) {
+      const int32_t ih = (int32_t) (oh * sh + kh) - (int32_t) pt;
+      for (uint32_t ci = 0; ci < (uint32_t) Cin; ++ci) {
+        float *dst = v_rows + (size_t) (ci * (uint32_t) KH + kh) * row_stride + CONV_PAD_OFF;
+        uint32_t i = 0;
+        if (ih >= 0 && ih < (int32_t) H) {
+          const float *src = x + ((size_t) ci * H + (size_t) ih) * W;
+          for (; i + 32 <= (uint32_t) W; i += 32) {
+            *((HVX_Vector *) (dst + i)) = hvx_vmemu(src + i);
+          }
+          for (; i < (uint32_t) W; ++i) dst[i] = src[i];
+        } else {
+          for (; i + 32 <= (uint32_t) W; i += 32) *((HVX_Vector *) (dst + i)) = zero;
+          for (; i < (uint32_t) W; ++i) dst[i] = 0.0f;
+        }
+      }
+    }
+    // Build the im2col B tiles for this output row.
+    for (uint32_t ct = 0; ct < n_col_row; ++ct) {
+      const uint32_t ow0 = ct * 32u;
+      for (uint32_t kt = 0; kt < n_kt; ++kt) {
+        __fp16 *tile = (__fp16 *) (v_B + ((size_t) ct * n_kt + kt) * 2048);
+        for (uint32_t p = 0; p < 16; ++p) {
+          const uint32_t k0 = kt * 32u + 2u * p;
+          const uint32_t k1 = k0 + 1u;
+          HVX_Vector v0 = zero, v1 = zero;
+          const uint32_t base = CONV_PAD_OFF + ow0 * sw - pl;
+          if (k0 < K) {
+            const float *p0 = v_rows + g_conv_taps[k0].rowoff + base + g_conv_taps[k0].kw;
+            v0 = conv_load_sw(p0, sw);
+          }
+          if (k1 < K) {
+            const float *p1 = v_rows + g_conv_taps[k1].rowoff + base + g_conv_taps[k1].kw;
+            v1 = conv_load_sw(p1, sw);
+          }
+          *((HVX_Vector *) (tile + p * 64)) = hvx_vec_f32_to_f16_shuff(v0, v1);
+        }
+      }
+    }
+    asm volatile("syncht" ::: "memory");
+    openhex_hmx_gemm_fp16((__fp16 *) v_out, (const __fp16 *) v_A, (const __fp16 *) v_B,
+                          (const __fp16 *) v_sc, n_rt, n_col_row, n_kt);
+    openhex_hmx_unpack_tiles_f32(out, (const __fp16 *) v_out, M, (uint32_t) OW,
+                                 n_col_row * 32u, S, oh * (uint32_t) OW, bias, NULL);
+  }
+  openhex_hmx_unlock(&m, use_lock2);
+  return AEE_SUCCESS;
+}
+
+// HMX FP16 conv (group=1, batch=1): output [1][Cout][OH][OW] =
+//   im2col(x) [S][K] x weight [Cout][K]^T + bias
+// Implemented as A = conv weights (activation tiles, prepacked once at setup) x
+// B = im2col(x) (weight tiles, built per call in VTCM). Output rows are Cout so
+// HMX output tiles unpack directly to NCHW rows (channel-major spatial).
+static int op_conv2d_hmx_f16(const openhex_htp_desc_t *d) {
+  const int64_t N = d->idims[0], Cin = d->idims[1], H = d->idims[2], W = d->idims[3];
+  const int64_t Cout = d->kdims[0], CinG = d->kdims[1], KH = d->kdims[2], KW = d->kdims[3];
+  const int64_t OH = d->odims[2], OW = d->odims[3];
+  const int64_t group = d->attrs[0];
+  const uint32_t sh = (uint32_t) d->attrs[1], sw = (uint32_t) d->attrs[2];
+  const uint32_t pt = (uint32_t) d->attrs[3], pl = (uint32_t) d->attrs[4];
+  const uint32_t dh = (uint32_t) d->attrs[7], dw = (uint32_t) d->attrs[8];
+  if (N != 1 || group != 1 || CinG != Cin || !g_vtcm_base) return AEE_EBADPARM;
+  if (!(KH == 1 && KW == 1 && sh == 1 && sw == 1 && pt == 0 && pl == 0 && dh == 1 && dw == 1)) {
+    return op_conv2d_hmx_rowwise(d);
+  }
+
+  const uint32_t M = (uint32_t) Cout;
+  const uint32_t S = (uint32_t) (OH * OW);
+  const uint32_t K = (uint32_t) (Cin * KH * KW);
+  if (M == 0 || S == 0 || K == 0) return AEE_EBADPARM;
+  const uint32_t M32 = (M + 31u) & ~31u;
+  const uint32_t K32 = (K + 31u) & ~31u;
+  const uint32_t n_rt = M32 / 32u;
+  const uint32_t n_kt = K32 / 32u;
+  const uint32_t n_ct = (S + 31u) / 32u;
+  const size_t sc_bytes = 2048;
+  const size_t wt_bytes = (size_t) n_rt * n_kt * 2048;
+  if (sc_bytes + wt_bytes + 2048 > g_vtcm_size) return AEE_EFAILED;
+
+  uint8_t *v_sc = g_vtcm_base;
+  uint8_t *v_A = v_sc + sc_bytes;
+  uint8_t *v_dyn = v_A + wt_bytes;
+  const size_t avail = g_vtcm_size - sc_bytes - wt_bytes;
+  const size_t per_col_tile = (size_t) (n_kt + n_rt) * 2048;
+  uint32_t max_chunk = (uint32_t) (avail / per_col_tile);
+  if (max_chunk == 0) return AEE_EFAILED;
+  if (max_chunk > n_ct) max_chunk = n_ct;
+
+  memcpy(v_A, fptr(d->ptr[1]), wt_bytes);
+  openhex_hmx_init_identity_scales((__fp16 *) v_sc);
+  const float *bias = d->ptr[2] ? fptr(d->ptr[2]) : NULL;
+  const float *x = fptr(d->ptr[0]);
+  float *out = fptr_mut(d->ptr[3]);
+
+  compute_res_hmx_mutex_t m;
+  int use_lock2 = 0;
+  if (openhex_hmx_lock(&m, &use_lock2) != 0) return AEE_EFAILED;
+  for (uint32_t ct0 = 0; ct0 < n_ct; ct0 += max_chunk) {
+    uint32_t chunk = n_ct - ct0;
+    if (chunk > max_chunk) chunk = max_chunk;
+    const uint32_t chunk_n = chunk * 32u;
+    uint8_t *v_B = v_dyn;
+    uint8_t *v_out = v_B + (size_t) chunk * n_kt * 2048;
+    openhex_hmx_im2col_to_weight_tiles((__fp16 *) v_B, x, (uint32_t) Cin, (uint32_t) H,
+                                       (uint32_t) W, (uint32_t) KH, (uint32_t) KW,
+                                       (uint32_t) OH, (uint32_t) OW, sh, sw, pt, pl, dh, dw,
+                                       ct0 * 32u, chunk_n, K32);
+    openhex_hmx_gemm_fp16((__fp16 *) v_out, (const __fp16 *) v_A, (const __fp16 *) v_B,
+                          (const __fp16 *) v_sc, n_rt, chunk, n_kt);
+    uint32_t n_valid = (S > ct0 * 32u) ? (S - ct0 * 32u) : 0;
+    if (n_valid > chunk_n) n_valid = chunk_n;
+    openhex_hmx_unpack_tiles_f32(out, (const __fp16 *) v_out, M, n_valid, chunk_n, S,
+                                 ct0 * 32u, bias, NULL);
+  }
+  openhex_hmx_unlock(&m, use_lock2);
+  return AEE_SUCCESS;
+}
+
+// HMX FP16 GEMM: out[M][N] = A[M][K] x W[N][K]^T (+ bias[N]).
+// W is prepacked [N32][K32] weight tiles in DDR; A is fp32 runtime activation.
+static int op_gemm_hmx_f16(const openhex_htp_desc_t *d) {
+  const uint32_t M = (uint32_t) d->attrs[0];
+  const uint32_t N = (uint32_t) d->attrs[1];
+  const uint32_t K = (uint32_t) d->attrs[2];
+  if (!M || !N || !K || !g_vtcm_base) return AEE_EBADPARM;
+  const uint32_t M32 = (M + 31u) & ~31u;
+  const uint32_t N32 = (N + 31u) & ~31u;
+  const uint32_t K32 = (K + 31u) & ~31u;
+  const uint32_t n_ct = N32 / 32u;
+  const uint32_t n_kt = K32 / 32u;
+  const uint32_t n_rt_total = M32 / 32u;
+  const size_t sc_bytes = 2048;
+  const size_t wt_bytes = (size_t) n_ct * n_kt * 2048;
+  if (sc_bytes + wt_bytes + 2048 > g_vtcm_size) return AEE_EFAILED;
+
+  uint8_t *v_sc = g_vtcm_base;
+  uint8_t *v_W = v_sc + sc_bytes;
+  uint8_t *v_dyn = v_W + wt_bytes;
+  const size_t avail = g_vtcm_size - sc_bytes - wt_bytes;
+  const size_t per_row_tile = (size_t) (n_kt + n_ct) * 2048;
+  uint32_t max_chunk = (uint32_t) (avail / per_row_tile);
+  if (max_chunk == 0) return AEE_EFAILED;
+  if (max_chunk > n_rt_total) max_chunk = n_rt_total;
+
+  memcpy(v_W, fptr(d->ptr[1]), wt_bytes);
+  openhex_hmx_init_identity_scales((__fp16 *) v_sc);
+  const float *A = fptr(d->ptr[0]);
+  const float *C = d->ptr[2] ? fptr(d->ptr[2]) : NULL;
+  float *out = fptr_mut(d->ptr[3]);
+
+  compute_res_hmx_mutex_t m;
+  int use_lock2 = 0;
+  if (openhex_hmx_lock(&m, &use_lock2) != 0) return AEE_EFAILED;
+  for (uint32_t rt0 = 0; rt0 < n_rt_total; rt0 += max_chunk) {
+    uint32_t chunk = n_rt_total - rt0;
+    if (chunk > max_chunk) chunk = max_chunk;
+    const uint32_t row_start = rt0 * 32u;
+    uint32_t rows = M - row_start;
+    if (rows > chunk * 32u) rows = chunk * 32u;
+    uint8_t *v_A = v_dyn;
+    uint8_t *v_out = v_A + (size_t) chunk * n_kt * 2048;
+    openhex_hmx_pack_f32_act_to_fp16_tiles((__fp16 *) v_A, A + (size_t) row_start * K, rows, K);
+    openhex_hmx_gemm_fp16((__fp16 *) v_out, (const __fp16 *) v_A, (const __fp16 *) v_W,
+                          (const __fp16 *) v_sc, chunk, n_ct, n_kt);
+    openhex_hmx_unpack_tiles_f32(out, (const __fp16 *) v_out, rows, N, N32, N, 0, NULL, C);
+  }
+  openhex_hmx_unlock(&m, use_lock2);
+  return AEE_SUCCESS;
+}
+
 AEEResult openhex_htp_execute(remote_handle64 handle, uint64_t desc_va) {
   (void)handle;
   // Descriptor page is rewritten by the host before each RPC; drop stale lines.
@@ -544,7 +904,7 @@ AEEResult openhex_htp_execute(remote_handle64 handle, uint64_t desc_va) {
       // ptr[0]=fp32 weight [N][K] (DDR), ptr[1]=fp16 tiles out (DDR); attrs[0]=N, attrs[1]=K
       const uint32_t N = (uint32_t) d->attrs[0];
       const uint32_t K = (uint32_t) d->attrs[1];
-      const size_t tiles_bytes = (size_t) (N / 32) * (K / 32) * 2048;
+      const size_t tiles_bytes = (size_t) ((N + 31u) / 32u) * ((K + 31u) / 32u) * 2048;
       if (!g_vtcm_base || tiles_bytes > g_vtcm_size) return AEE_EFAILED;
       openhex_hmx_pack_f32_weight_to_fp16_tiles((__fp16 *) g_vtcm_base, fptr(d->ptr[0]), N, K);
       memcpy(fptr_mut(d->ptr[1]), g_vtcm_base, tiles_bytes);
@@ -552,12 +912,25 @@ AEEResult openhex_htp_execute(remote_handle64 handle, uint64_t desc_va) {
       break;
     }
     case OPENHEX_HTP_OP_HMX_PACK_ACT_F32: {
-      // ptr[0]=fp32 activation [M][K] (DDR), ptr[1]=fp16 tiles out (DDR);
-      // attrs[0]=M, attrs[1]=K
+      // ptr[0]=fp32 matrix [M][K] (DDR), ptr[1]=fp16 activation tiles out (DDR);
+      // attrs[0]=M, attrs[1]=K. Also used to prepack conv weights as A tiles.
       const uint32_t M = (uint32_t) d->attrs[0];
       const uint32_t K = (uint32_t) d->attrs[1];
-      openhex_hmx_pack_f32_act_to_fp16_tiles((__fp16 *) fptr_mut(d->ptr[1]), fptr(d->ptr[0]), M, K);
-      cache_flush(d->ptr[1], (uint64_t) M * K * sizeof(__fp16));
+      const size_t tiles_bytes = (size_t) ((M + 31u) / 32u) * ((K + 31u) / 32u) * 2048;
+      if (!g_vtcm_base || tiles_bytes > g_vtcm_size) return AEE_EFAILED;
+      openhex_hmx_pack_f32_act_to_fp16_tiles((__fp16 *) g_vtcm_base, fptr(d->ptr[0]), M, K);
+      memcpy(fptr_mut(d->ptr[1]), g_vtcm_base, tiles_bytes);
+      cache_flush(d->ptr[1], tiles_bytes);
+      break;
+    }
+    case OPENHEX_HTP_OP_CONV2D_HMX_F16: {
+      int rc = op_conv2d_hmx_f16(d);
+      if (rc != AEE_SUCCESS) return (AEEResult) rc;
+      break;
+    }
+    case OPENHEX_HTP_OP_GEMM_HMX_F16: {
+      int rc = op_gemm_hmx_f16(d);
+      if (rc != AEE_SUCCESS) return (AEEResult) rc;
       break;
     }
     case OPENHEX_HTP_OP_HMX_GEMM_F16: {

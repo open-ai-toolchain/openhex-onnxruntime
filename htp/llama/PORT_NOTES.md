@@ -118,3 +118,47 @@ DSP 内核几乎都依赖：
 - [ ] P0-5：HMX Conv（`conv2d-ops.c`，DDR 直算单线程先跑通，再补 VTCM/DMA）
 - [ ] P1：INT8 W8A8（`matmul-hmx-w8a8.c`）+ INT4 packed 权重（`hmx-w8a8-utils.h`）
 - [ ] P2：cache/RPC/epilogue 融合 + profiling + device_v02 报告
+
+## M2 完成（2026-12-28）：HMX FP16 Conv/Gemm 接入 + HVX depthwise + 动态图 HMX
+- **关键发现 1：HTP power/DCVS**。B4-2 加入 `HAP_power_set_apptype(COMPUTE_CLIENT_CLASS)` + HVX/HMX power_up 后，
+  默认 DCVS 会把 HTP 降到低功耗档，导致连 FP32 scalar/HVX 节点都比 v0.1 慢 2–4x（NOP RPC 0.40→0.76 ms）。
+  修复：与 llama.cpp BURST profile 一致，追加 `HAP_power_set_DCVS_v3`（`dcvs_enable=FALSE`、
+  bus/core min/max/target=`HAP_DCVS_VCORNER_MAX`、`sleep_disable=TRUE`），再开 HVX/HMX。修复后 MNIST 8 节点 profile 总和恢复。
+- **关键发现 2：DDR 向量 load 对齐**。`openhex_hmx_pack_f32_act_to_fp16_tiles` /
+  `pack_f32_weight_to_fp16_tiles` exact 路径的 `hvx_vmem` 对齐 load 不能用于 64B 对齐而非 128B 对齐的
+  initializer 地址（v73 aligned vmem 会按 128B 截断地址）；改为 `hvx_vmemu`。同时 host arena 张量对齐 64→256B
+  （`kTensorAlign=256`，`Reserve` 对齐 256B），修复 MobileNetV2 精度（此前 cos 0.28）。
+- **关键发现 3：VTCM 中 HMX tile buffer 必须 2KB 对齐**。`openhex_hmx_gemm_fp16` 的 act/weight/out tile
+  基址须 2048B 对齐；row-wise conv 的 scratch 区按 2048B 向上对齐后修复小 K 通道错误。
+- **FP16 HMX Conv（全尺寸）**：
+  - 1x1 pointwise：`openhex_hmx_im2col_to_weight_tiles` fast path（NCHW 直接 HVX load→f16 交错成 B tiles），
+    A=conv weights [Cout][K]（setup 时 PACK_ACT 一次，存 DDR），B=im2col [spatial][K]，输出 HMX tile 直接
+    unpack 成 NCHW（行=Cout），支持非 32 倍数（padding）与 VTCM 分块。
+  - kxk/strided/padded：row-wise HVX im2col。按输出行把输入行拷贝进 VTCM 零填充 scratch，每 128B B tile
+    block 用 2 次 HVX load（stride1/stride2 用 `W_vdeal_VVR` 去交错）+ `hvx_vec_f32_to_f16_shuff` 生成；
+    每输出行跑一次 HMX GEMM，再按行 unpack（支持任意 OH/OW、非对称 pad、stride2）。
+  - 支持 bias（fp32 unpack 时按输出通道加）；Host 端为每个可加速 Conv 生成一次性 prepack 节点
+    （`HMX_PACK_ACT_F32`），在 `HtpExecState::Init` 执行。
+- **HVX FP32 depthwise**：每个通道在 VTCM 构建一次全平面零填充副本，按 32 输出列向量化 qf32 MAC；
+  stride1/2、k3x3/5x5 数值与 FP32 参考一致（max_abs ≤ 4e-7）。
+- **Gemm HMX**：ONNX Gemm（transB=1, alpha=beta=1, 2D weight initializer）走 `HMX_PACK_W_F16` prepack +
+  `OPENHEX_HTP_OP_GEMM_HMX_F16`（支持 padded M/N/K、fp32 bias）。
+- **动态形状图（SSD）也接 HMX**：`BuildPlanFromTemplate` 在运行时 shape 已知时把可加速 Conv 转成
+  `CONV2D_HMX_F16` 并插入 prepack 节点（SSD 的 Conv 全为 claim-dyn）。
+- **测试**：`tests/htp/test_hmx_ops.c` 覆盖 GEMM（含 1x1000x1280、K=1152 长 dot、K=27 padded）、
+  1x1/k3x3/k5x5 Conv（stride1/2、pad、非对称/大 shape、64B 偏移）、depthwise 7 组，全部 PASS。
+- **设备结果（Xiaomi 13 / SM8550 / HTP v73，C 列 OpenHex ORT，无 QNN）**：
+  | 模型 | A QNN native mean | B QNN EP p50 | C v0.1 FP32 p50 | C v0.2 FP16-HMX p50 | C 加速比 vs v0.1 | D CPU p50 |
+  |---|---|---|---|---|---|---|
+  | MNIST | 2.626 ms | 0.904 ms | 10.081 ms | **1.508 ms** | 6.7x | 0.078 ms |
+  | MobileNetV2 | 3.220 ms | 3.908 ms | 923.897 ms | **104.8 ms** | 8.8x | 22.048 ms |
+  | SqueezeNet | 2.729 ms | 2.022 ms | 1680.408 ms | **132.4 ms** | 12.7x | 14.515 ms |
+  | ResNet50-v2 | 5.622 ms | 12.155 ms | 30172.028 ms | **321.9 ms** | 93.7x | 160.515 ms |
+  | SSD-MobileNetV1 | N/A | 70.863 ms | 2951.490 ms | **298.8 ms** | 9.9x | 67.662 ms |
+  - MobileNetV2/SqueezeNet/MNIST: warmup2/runs10；ResNet50 warmup1/runs3；SSD warmup1/runs5（临时里程碑值，最终统一复测）。
+  - 精度 vs ORT CPU FP32 golden（max_abs / cosine / argmax）：
+    MNIST 6.13e-4 / 0.99999994 / 一致；MobileNetV2 1.80e-2 / 0.9999973 / 一致；
+    SqueezeNet 1.03e-2 / 0.99999994 / 一致；ResNet50 9.04e-3 / 0.9999985 / 一致；
+    SSD 输出0 1.02e-4 / 1.0（FP16 误差；v0.1 FP32 为 1.19e-7）。
+  - 仍为 FP32 路径：depthwise 之后的 Clip/Add 等 elementwise（HVX f32）与 SSD 的 CPU fallback 子图（Loop/NMS/Cast/shape）。
+- 下一步：W8A8 INT8（`hmx-mm-w8a8-kernels.h` / `hmx-w8a8-utils.h`）与 INT4 packed 权重（复用 INT8 计算、DDR 带宽减半）。

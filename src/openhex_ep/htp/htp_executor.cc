@@ -10,7 +10,7 @@
 
 namespace openhex {
 namespace {
-constexpr size_t kTensorAlign = 64;
+constexpr size_t kTensorAlign = 256;
 
 size_t AlignUp(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
 
@@ -33,10 +33,10 @@ bool HtpExecState::Init(HtpSession& session, const HtpGraphPlan& plan) {
   size_t end = 0;
   for (const auto& kv : plan.tensors) {
     const auto& t = kv.second;
-    if (!t.is_float) continue;
-    end = AlignUp(end, kTensorAlign);
+    if (!t.is_float && t.raw_bytes == 0) continue;
+    end = AlignUp(end, t.raw_bytes ? size_t{2048} : kTensorAlign);
     rel[kv.first] = end;
-    end += t.numel * sizeof(float);
+    end += t.raw_bytes ? t.raw_bytes : t.numel * sizeof(float);
   }
   end = AlignUp(end + 64, kTensorAlign);
   size_t block_base = 0;
@@ -56,6 +56,28 @@ bool HtpExecState::Init(HtpSession& session, const HtpGraphPlan& plan) {
   if (!session.SyncFull()) {
     std::fprintf(stderr, "[openhex][htp] initial cache sync failed\n");
     return false;
+  }
+  // Pack tensor weights once (HMX tile layout) on the DSP.
+  for (const auto& pp : plan.prepack_nodes) {
+    openhex_htp_desc_t desc = pp.desc;
+    for (size_t i = 0; i < 8; ++i) {
+      desc.ptr_bytes[i] = pp.ptr_bytes[i];
+      desc.ptr_flags[i] = pp.ptr_flags[i];
+      if (pp.ptr_names[i].empty()) {
+        desc.ptr[i] = 0;
+        continue;
+      }
+      auto oit = offsets.find(pp.ptr_names[i]);
+      if (oit == offsets.end()) {
+        std::fprintf(stderr, "[openhex][htp] prepack missing tensor %s\n", pp.ptr_names[i].c_str());
+        return false;
+      }
+      desc.ptr[i] = session.dsp_base() + oit->second;
+    }
+    if (!session.Execute(&desc)) {
+      std::fprintf(stderr, "[openhex][htp] prepack op=%u failed\n", desc.op);
+      return false;
+    }
   }
   ok = true;
   return true;

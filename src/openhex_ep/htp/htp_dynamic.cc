@@ -59,6 +59,15 @@ bool BroadcastShape(const std::vector<int64_t>& a, const std::vector<int64_t>& b
   return true;
 }
 
+int DynConvPrec() {
+  const char* e = std::getenv("OPENHEX_HTP_CONV_PRECISION");
+  if (!e || !*e) return 1;
+  if (std::strcmp(e, "fp32") == 0) return 0;
+  if (std::strcmp(e, "w8a8") == 0) return 2;
+  if (std::strcmp(e, "w4a8") == 0 || std::strcmp(e, "w4") == 0) return 3;
+  return 1;
+}
+
 bool DynHmxDisabled(const std::string& name) {
   if (std::getenv("OPENHEX_HTP_NO_HMX") || std::getenv("OPENHEX_HTP_NO_HMX_CONV")) return true;
   const char* only = std::getenv("OPENHEX_HTP_HMX_ONLY");
@@ -139,6 +148,7 @@ bool BuildPlanFromTemplate(const HtpGraphTemplate& tpl,
     std::vector<int64_t> out_shape;
     bool conv_hmx = false;
     std::string conv_packed;
+    bool conv_w4 = false;
     uint64_t conv_wt_bytes = 0;
     uint64_t conv_w_bytes = 0;
     int64_t conv_hmx_m = 0, conv_hmx_k = 0;
@@ -246,41 +256,86 @@ bool BuildPlanFromTemplate(const HtpGraphTemplate& tpl,
           }
           int64_t K = CinG * KH * KW;
           if (ok && K > 0 && K <= 8192 && out_shape.size() == 4) {
-            const uint64_t n_rt = static_cast<uint64_t>((Cout + 31) / 32);
-            const uint64_t n_kt = static_cast<uint64_t>((K + 31) / 32);
-            uint64_t wt = n_rt * n_kt * 2048u;
+            const int prec = DynConvPrec();
             bool fits = false;
-            if (KH == 1 && KW == 1 && sh == 1 && sw == 1 && desc.attrs[3] == 0 &&
-                desc.attrs[4] == 0) {
-              uint64_t per = (n_kt + n_rt) * 2048u;
-              fits = wt + 2048u + per <= 7u * 1024u * 1024u;
-            } else {
-              uint64_t rows = static_cast<uint64_t>(Cin) * static_cast<uint64_t>(KH);
-              uint64_t need = 64u + static_cast<uint64_t>(W);
-              uint64_t need2 = 64u +
-                  static_cast<uint64_t>((OW - 1) * sw + (KW - 1) -
-                                        desc.attrs[4] + (sw == 2 ? 64 : 32) + 1);
-              if (need2 > need) need = need2;
-              uint64_t row_stride = (need + 31u) & ~31u;
-              uint64_t scratch = (rows * row_stride * 4u + 2047u) & ~2047u;
-              uint64_t ncol = static_cast<uint64_t>((OW + 31) / 32);
-              uint64_t b = ncol * n_kt * 2048u;
-              uint64_t o = n_rt * ncol * 2048u;
-              fits = 2048u + wt + scratch + b + o <= 7u * 1024u * 1024u;
+            uint64_t wt = 0;
+            if (prec >= 2) {
+              const uint64_t n_kt = static_cast<uint64_t>((K + 31) / 32);
+              const uint64_t n_groups = (n_kt + 63u) / 64u;
+              const uint64_t n_rt64 = static_cast<uint64_t>((Cout + 63) / 64);
+              const uint64_t mc_pad = n_rt64 * 64u;
+              const uint64_t tiles_bytes = n_rt64 * n_kt * 2048u;
+              const uint64_t scales_bytes = n_groups * mc_pad * sizeof(float);
+              uint64_t vtcm = tiles_bytes + scales_bytes;
+              const bool is1x1 = (KH == 1 && KW == 1 && sh == 1 && sw == 1 &&
+                                  desc.attrs[3] == 0 && desc.attrs[4] == 0);
+              vtcm += n_kt * 4096u + n_kt * 1024u + n_groups * (128u + 512u);
+              vtcm += n_groups * n_rt64 * 4096u;
+              if (!is1x1) {
+                const uint64_t owpad = (static_cast<uint64_t>(OW) + 31u) & ~31u;
+                int64_t need = 64 + W;
+                int64_t need2 = 64 + static_cast<int64_t>((owpad - 1u) * sw) - desc.attrs[4] +
+                                (KW - 1) + (sw == 2 ? 64 : 32) + 1;
+                if (need2 > need) need = need2;
+                if (need < 0) need = 0;
+                const uint64_t row_stride = (static_cast<uint64_t>(need) + 31u) & ~63u;
+                vtcm += static_cast<uint64_t>(Cin * KH) * row_stride * sizeof(float);
+              }
+              if (vtcm <= 7u * 1024u * 1024u) {
+                fits = true;
+                wt = (prec == 3 ? n_rt64 * n_kt * 1024u : tiles_bytes) + scales_bytes;
+                conv_hmx = true;
+                conv_w4 = (prec == 3);
+                conv_wt_bytes = wt;
+                conv_w_bytes = wit->second.numel * sizeof(float);
+                conv_hmx_m = Cout;
+                conv_hmx_k = K;
+                conv_packed = tn.name + (conv_w4 ? "__w4_conv_w" : "__w8_conv_w");
+                while (plan.tensors.count(conv_packed)) conv_packed += "_";
+                HtpTensorPlan pt;
+                pt.raw_bytes = static_cast<size_t>(wt);
+                pt.shape4 = {1, 1, 1, 1};
+                plan.tensors.emplace(conv_packed, std::move(pt));
+                desc.op = conv_w4 ? OPENHEX_HTP_OP_W4A8_CONV : OPENHEX_HTP_OP_W8A8_CONV;
+              }
             }
-            if (fits) {
-              conv_hmx = true;
-              conv_wt_bytes = wt;
-              conv_w_bytes = wit->second.numel * sizeof(float);
-              conv_hmx_m = Cout;
-              conv_hmx_k = K;
-              conv_packed = tn.name + "__hmx_conv_a";
-              while (plan.tensors.count(conv_packed)) conv_packed += "_";
-              HtpTensorPlan pt;
-              pt.raw_bytes = static_cast<size_t>(wt);
-              pt.shape4 = {1, 1, 1, 1};
-              plan.tensors.emplace(conv_packed, std::move(pt));
-              desc.op = OPENHEX_HTP_OP_CONV2D_HMX_F16;
+            if (!fits) {
+              const uint64_t n_rt = static_cast<uint64_t>((Cout + 31) / 32);
+              const uint64_t n_kt = static_cast<uint64_t>((K + 31) / 32);
+              uint64_t wt_f16 = n_rt * n_kt * 2048u;
+              if (KH == 1 && KW == 1 && sh == 1 && sw == 1 && desc.attrs[3] == 0 &&
+                  desc.attrs[4] == 0) {
+                uint64_t per = (n_kt + n_rt) * 2048u;
+                fits = wt_f16 + 2048u + per <= 7u * 1024u * 1024u;
+              } else {
+                uint64_t rows = static_cast<uint64_t>(Cin) * static_cast<uint64_t>(KH);
+                uint64_t need = 64u + static_cast<uint64_t>(W);
+                uint64_t need2 = 64u +
+                    static_cast<uint64_t>((OW - 1) * sw + (KW - 1) -
+                                          desc.attrs[4] + (sw == 2 ? 64 : 32) + 1);
+                if (need2 > need) need = need2;
+                uint64_t row_stride = (need + 31u) & ~31u;
+                uint64_t scratch = (rows * row_stride * 4u + 2047u) & ~2047u;
+                uint64_t ncol = static_cast<uint64_t>((OW + 31) / 32);
+                uint64_t b = ncol * n_kt * 2048u;
+                uint64_t o = n_rt * ncol * 2048u;
+                fits = 2048u + wt_f16 + scratch + b + o <= 7u * 1024u * 1024u;
+              }
+              if (fits) {
+                conv_hmx = true;
+                conv_w4 = false;
+                conv_wt_bytes = wt_f16;
+                conv_w_bytes = wit->second.numel * sizeof(float);
+                conv_hmx_m = Cout;
+                conv_hmx_k = K;
+                conv_packed = tn.name + "__hmx_conv_a";
+                while (plan.tensors.count(conv_packed)) conv_packed += "_";
+                HtpTensorPlan pt;
+                pt.raw_bytes = static_cast<size_t>(wt_f16);
+                pt.shape4 = {1, 1, 1, 1};
+                plan.tensors.emplace(conv_packed, std::move(pt));
+                desc.op = OPENHEX_HTP_OP_CONV2D_HMX_F16;
+              }
             }
           }
         }
@@ -411,7 +466,13 @@ bool BuildPlanFromTemplate(const HtpGraphTemplate& tpl,
       np.ptr_names[1] = conv_packed;
       HtpPrepackPlan pp;
       std::memset(&pp.desc, 0, sizeof(pp.desc));
-      pp.desc.op = OPENHEX_HTP_OP_HMX_PACK_ACT_F32;
+      if (np.desc.op == OPENHEX_HTP_OP_W8A8_CONV) {
+        pp.desc.op = OPENHEX_HTP_OP_W8A8_PACK_CONV_W;
+      } else if (np.desc.op == OPENHEX_HTP_OP_W4A8_CONV) {
+        pp.desc.op = OPENHEX_HTP_OP_W4A8_PACK_CONV_W;
+      } else {
+        pp.desc.op = OPENHEX_HTP_OP_HMX_PACK_ACT_F32;
+      }
       pp.desc.ndim = OPENHEX_HTP_MAX_DIMS;
       pp.desc.attrs[0] = conv_hmx_m;
       pp.desc.attrs[1] = conv_hmx_k;

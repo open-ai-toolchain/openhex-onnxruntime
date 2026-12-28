@@ -18,6 +18,7 @@ set(HTP_LIB openhex-htp-${DSP_VERSION})
 add_library(${HTP_LIB} SHARED
     main.c
     hmx_f16_core.c
+    hmx_w8a8_core.c
     openhex_htp_skel.c)
 
 build_idl(openhex_htp.idl ${HTP_LIB})

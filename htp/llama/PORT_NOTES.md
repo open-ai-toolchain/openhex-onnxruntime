@@ -169,3 +169,17 @@ DSP 内核几乎都依赖：
 - 精度 vs D：cosine 0.9999973–1.0，argmax 全部一致；max_abs MNIST 6.13e-4 / MobileNet 1.80e-2 / SqueezeNet 1.03e-2 / ResNet50 9.04e-3 / SSD 首输出 1.02e-4（FP16 舍入级别，1e-4 目标仅 SSD 接近）。
 - 报告与产物：`benchmarks/reports/device_v02_summary.md`、`device_v02_results.csv`、`artifacts/device_v02/`（raw JSON/bins + `profiles/*_profile.json`）。
 - 剩余瓶颈（profile）：SqueezeNet/ResNet50 MaxPool 标量 FP32（80/52 ms）、Relu（11–30 ms）、SSD Preprocessor Sub/Mul 广播标量（50–58 ms）、MobileNet Clip 19 ms；INT8 W8A8 / INT4 packed weights 未实现，为下一里程碑。
+
+## M3（进行中，2026-12-28）：HMX INT8 W8A8 / INT4 packed 原型
+- 新增 `htp/hmx_w8a8_core.c/.h`：直接复用 vendored llama.cpp `hmx-mm-w8a8-kernels.h` 的静态函数（`quantize_act_step_rows_f32_w8a8`、`core_dot_chunk_w8a8_sm`、`w8a8_sm_eval_tile_quad_ng_none`、`hmx_w8a8_emit_scales_and_bias`），并自写：
+  - `openhex_w8a8_quantize_weight_b_f32`：fp32 [N][K] -> s8 weight.b tile + 每列每 superblock(2048K) scale + 512B bias/scale bank（weight.b 布局按 llama Q8_0 tiled 布局验证：128B 向量 p、字节 4*row+j = k 4p+j）。
+  - `openhex_w8a8_quantize_rows_f32` / `openhex_w8a8_quantize_im2col_k32` / `openhex_w8a8_gemm_core` / `openhex_w8a8_decode_out`。
+  - 交换操作数方向的 Conv：A=weights [Cout][K] 作为 u8 activation tiles（prepack），B=im2col [32 spatial][K] 作为 s8 weight.b tiles（运行时按输出行 32 列块量化），输出 [Cout][spatial] 直接 NCHW，无需转置。使用 u8=128+q（bias bank 自动减 128*sum_w）与 fp32 bias 行。
+  - INT4 packed：`openhex_w8a8_pack_conv_w4_f32` 每行每 superblock 量化到 [-7,7]（scale=max/7），按 2 个 128B u8 tile 向量 -> 1 个 128B packed 向量（低/高 nibble，u8解码=120+n），`openhex_w8a8_expand_w4_tiles` 运行时用 HVX(`vand`/`vlsr`/字节加) 展开回 u8 activation tiles 再复用同一 HMX INT8 core。
+  - 新 op：105 W8A8 GEMM 测试、106/107 W8A8 pack/conv、108/109 W4A8 pack/conv。Host 通过 `OPENHEX_HTP_CONV_PRECISION=w8a8|w4a8` 选择（**默认仍为 fp16**）。
+- 设备测试（`tests/htp/test_w8a8.c`）：W8A8 GEMM 6 组（含 K=2304 双 superblock、1x1000x1280）全部 cos>=0.99996；W8A8 Conv 6 组（1x1/3x3/5x5/stride2/pad）全部 PASS（cos>=0.99998）；W4A8 Conv 4 组 PASS（cos 0.9928–0.9987）。**注意 256B 对齐**：packed tensor/输出 buffer 需 256B 对齐（测试中 4B 对齐布局会出错，host plan 张量已 256B 对齐）。
+- 整模型实验（opt-in，非默认）：
+  - MobileNetV2 W8A8 322ms / cos 0.99693 / argmax 一致；W4A8 318ms / cos 0.593。
+  - SqueezeNet W8A8 350ms / cos 0.99975；W4A8 350ms / cos 0.833。
+  - 结论：**尚未达到 v0.2 精度/延迟验收**。原因：(1) 运行时 im2col 量化仍为标量循环（每元素一次乘加+字节写），且按输出行 32 列做大量小 core_dot 调用（未配对/未合并列块），延迟比 FP16 HMX 慢 3x；(2) W8A8 单层精度足够但深层累积后 MobileNet cos 0.9969（HMX 16-bit 输出量化的右移 p 损失 + 每 superblock 权重 scale）；(3) INT4 每 2048K 才有一个 scale，动态范围不足，需改为 Q4_0 风格每 32/64K block scale 并在运行时 rescale 到 int8/u8 tiles（llama `rescale_q4_0_weight_superblock_impl` 思路），同时向量化量化并使用成对列块大 chunk。
+- 下一步：向量化 im2col 量化（HVX 32x32 字节转置/批量列块）、把 W8A8 输出精度/scale 策略调到 cosine>=0.9999、W4 改为 block-scale packed + rescale；达标后再切默认并更新 device_v02 报告。

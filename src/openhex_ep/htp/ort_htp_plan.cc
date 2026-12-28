@@ -30,6 +30,16 @@ bool HmxDisabled() {
   return disabled;
 }
 
+// 0=off(fp32 fallback), 1=fp16 HMX (default), 2=w8a8 HMX, 3=w4a8 HMX
+int ConvPrecisionEnv() {
+  const char* e = std::getenv("OPENHEX_HTP_CONV_PRECISION");
+  if (!e || !*e) return 1;
+  if (std::strcmp(e, "fp32") == 0) return 0;
+  if (std::strcmp(e, "w8a8") == 0) return 2;
+  if (std::strcmp(e, "w4a8") == 0 || std::strcmp(e, "w4") == 0) return 3;
+  return 1;
+}
+
 bool HmxConvDisabled() {
   static const bool disabled = std::getenv("OPENHEX_HTP_NO_HMX_CONV") != nullptr;
   return disabled;
@@ -497,6 +507,9 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
         if (!conv_bias) return nullptr;
       }
       bool hmx = false;
+      bool w8_conv = false;
+      size_t w8_bytes = 0;
+      const int conv_prec = ConvPrecisionEnv();
       int64_t Cout = 0, K = 0;
       if (!HmxDisabled() && !HmxConvDisabled() && !HmxConvSkipped(node->Name()) &&
           w->is_initializer && w->orig_shape.size() == 4 &&
@@ -505,21 +518,74 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
         int64_t cin = in0->orig_shape[1];
         int64_t kh = w->orig_shape[2], kw = w->orig_shape[3];
         K = cin * kh * kw;
-        hmx = (in0->orig_shape[0] == 1 && out_orig[0] == 1 && out_orig[1] == Cout &&
-               w->orig_shape[1] == cin && Cout > 0 && K > 0 && K <= 8192 &&
-               d.attrs[7] == 1 && d.attrs[8] == 1 &&
-               (d.attrs[1] > 0) && (d.attrs[2] == 1 || d.attrs[2] == 2));
-        if (hmx && conv_bias) {
-          hmx = conv_bias->is_initializer && conv_bias->is_float &&
-                conv_bias->numel == static_cast<size_t>(Cout);
+        bool base_ok = (in0->orig_shape[0] == 1 && out_orig[0] == 1 && out_orig[1] == Cout &&
+                        w->orig_shape[1] == cin && Cout > 0 && K > 0 && K <= 8192 &&
+                        d.attrs[7] == 1 && d.attrs[8] == 1 &&
+                        (d.attrs[1] > 0) && (d.attrs[2] == 1 || d.attrs[2] == 2));
+        if (base_ok && conv_bias) {
+          base_ok = conv_bias->is_initializer && conv_bias->is_float &&
+                    conv_bias->numel == static_cast<size_t>(Cout);
         }
-        if (hmx) {
+        if (base_ok && conv_prec >= 2) {
+          const int64_t n_kt = (K + 31) / 32;
+          const int64_t n_groups = (n_kt + 63) / 64;
+          const int64_t n_rt64 = (Cout + 63) / 64;
+          const int64_t mc_pad = n_rt64 * 64;
+          const size_t tiles_bytes = static_cast<size_t>(n_rt64) * n_kt * 2048;
+          const size_t scales_bytes = static_cast<size_t>(n_groups) * mc_pad * sizeof(float);
+          uint64_t vtcm = tiles_bytes + scales_bytes;
+          const bool is1x1 = (kh == 1 && kw == 1 && d.attrs[1] == 1 && d.attrs[2] == 1 &&
+                              d.attrs[3] == 0 && d.attrs[4] == 0);
+          vtcm += static_cast<uint64_t>(n_kt) * 4096u + static_cast<uint64_t>(n_kt) * 1024u;
+          vtcm += static_cast<uint64_t>(n_groups) * (128u + 512u);
+          vtcm += static_cast<uint64_t>(n_groups) * n_rt64 * 4096u;
+          if (!is1x1) {
+            const int64_t W = in0->orig_shape[3];
+            const int64_t OW = d.odims[3];
+            const int64_t owpad = ((OW + 31) / 32) * 32;
+            int64_t need = 64 + W;
+            int64_t need2 = 64 + (owpad - 1) * d.attrs[2] - d.attrs[4] + (kw - 1) +
+                            (d.attrs[2] == 2 ? 64 : 32) + 1;
+            if (need2 > need) need = need2;
+            if (need < 0) need = 0;
+            const int64_t row_stride = (need + 31) & ~int64_t{31};
+            vtcm += static_cast<uint64_t>(cin * kh * row_stride) * sizeof(float);
+          }
+          if (vtcm <= 7u * 1024u * 1024u) {
+            w8_conv = true;
+            w8_bytes = (conv_prec == 3 ? static_cast<size_t>(n_rt64) * n_kt * 1024u
+                                       : tiles_bytes) + scales_bytes;
+          }
+        }
+        if (base_ok && !w8_conv) {
+          hmx = true;
           size_t wt_bytes = static_cast<size_t>((Cout + 31) / 32) * ((K + 31) / 32) * 2048;
           size_t per_tile = static_cast<size_t>(((K + 31) / 32) + ((Cout + 31) / 32)) * 2048;
-          if (wt_bytes + 2048 + per_tile > 7u * 1024 * 1024) hmx = false;
+          if (wt_bytes + 2048 + per_tile > 7u * 1024u * 1024u) hmx = false;
         }
       }
-      if (hmx) {
+      if (w8_conv) {
+        const bool use_w4 = (conv_prec == 3);
+        d.op = use_w4 ? OPENHEX_HTP_OP_W4A8_CONV : OPENHEX_HTP_OP_W8A8_CONV;
+        std::string packed = add_packed(node->Name() + (use_w4 ? "__w4_conv_w" : "__w8_conv_w"), w8_bytes);
+        ptr(0, input_name(0));
+        ptr(1, packed);
+        if (conv_bias) ptr(2, input_name(2));
+        ptr(3, out_name);
+        HtpPrepackPlan pp;
+        std::memset(&pp.desc, 0, sizeof(pp.desc));
+        pp.desc.op = use_w4 ? OPENHEX_HTP_OP_W4A8_PACK_CONV_W : OPENHEX_HTP_OP_W8A8_PACK_CONV_W;
+        pp.desc.ndim = OPENHEX_HTP_MAX_DIMS;
+        pp.desc.attrs[0] = Cout;
+        pp.desc.attrs[1] = K;
+        pp.ptr_names[0] = input_name(1);
+        pp.ptr_bytes[0] = static_cast<uint64_t>(w->numel) * sizeof(float);
+        pp.ptr_flags[0] = OPENHEX_HTP_PTR_WEIGHT;
+        pp.ptr_names[1] = packed;
+        pp.ptr_bytes[1] = w8_bytes;
+        pp.ptr_flags[1] = OPENHEX_HTP_PTR_OUT;
+        plan->prepack_nodes.push_back(pp);
+      } else if (hmx) {
         d.op = OPENHEX_HTP_OP_CONV2D_HMX_F16;
         const size_t wt_bytes = static_cast<size_t>((Cout + 31) / 32) * ((K + 31) / 32) * 2048;
         std::string packed = add_packed(node->Name() + "__hmx_conv_a", wt_bytes);

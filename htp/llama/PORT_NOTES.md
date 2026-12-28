@@ -58,9 +58,23 @@ DSP 内核几乎都依赖：
   `matmul-hmx-f16.h`/`matmul-hmx-w8a8.c`），而这需要移植“运行时子集”：VTCM staging + hmx_queue + 权重重排。
 - FP32 HVX 路径已被编译器吃满；后续 P0-5/P1 的重心是 **HMX Conv/Gemm + INT8/W4A8**，而不是继续手写 HVX。
 
+## A1 完成（2026-12-27）
+- 新增 `htp/hmx_f16_core.c`：从 llama `hmx-mm-f16-kernels.h` 抽出**自包含**的
+  HMX FP16 32x32 tile GEMM 核心 + 权重重排，只依赖 `hvx-utils.h`/`hmx-utils.h`/`hex-fastdiv.h`
+  （不含 hmx-queue/htp-ctx/线程），已编译进 `libopenhex-htp-v73.so`。
+  - `openhex_hmx_pack_f32_weight_to_fp16_tiles`：fp32 [N][K] → fp16 HMX tile（verbatim 移植 llama 的
+    `quantize_f32_weight_to_fp16_tiles_task`，布局与 llama 一致）
+  - `openhex_hmx_gemm_fp16`：`mxmem/mxclracc.hf` 内联汇编的 HMX 矩阵乘核心
+  - `openhex_hmx_init_scales`：bias/scale 256 字节区
+- **约束**：N、K 必须是 32 的倍数，指针 128 字节对齐；tile = 32x32 fp16 = 2048 字节；
+  `n_col_tiles=N/32`、`n_dot_tiles=K/32`、`n_row_tiles=M/32`。
+- 下一步验证：加一个 FastRPC 测试入口，在设备上跑小矩阵 GEMM，比对主机 golden（数值验证 A1+B4）。
+
 ## 后续 TODO（修正后）
 - [x] P0-3：elementwise HVX（已完成并验证，MobileNet -11%）
-- [ ] P0-4：HMX 运行时子集 shim（htp-ctx/tensor/vtcm/hmx-queue 单线程化），先接 `matmul-hmx-f16`（Gemm）
+- [x] A1：HMX FP16 tile GEMM 核心 + 权重重排（已编译进库）
+- [ ] B4：设备端小矩阵 GEMM 数值自测（比对主机 golden）
+- [ ] P0-4：HMX 运行时子集 shim（htp-ctx/tensor/vtcm/hmx-queue 单线程化），接 `matmul-hmx-f16`
 - [ ] P0-5：HMX Conv（`conv2d-ops.c`，DDR 直算单线程先跑通，再补 VTCM/DMA）
 - [ ] P1：INT8 W8A8（`matmul-hmx-w8a8.c`）+ INT4 packed 权重（`hmx-w8a8-utils.h`）
 - [ ] P2：cache/RPC/epilogue 融合 + profiling + device_v02 报告

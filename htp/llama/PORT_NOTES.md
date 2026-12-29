@@ -282,3 +282,14 @@ DSP 内核几乎都依赖：
   `hvx_vec_mul_f32_f32` + `hvx_vec_add_f32_f32`。
 - 下一步：1x1 stride1 im2col 最后 partial chunk（S 非 32 倍数）标量回退向量化；SSD 剩余 depthwise 优化；
   Conv 大 3x3（im2col 行复用/多输出行共享 scratch）；刷新 device_v02 报告。
+
+## M8（2026-12-29）：im2col partial chunk 向量化 + unpack partial store 向量化 + 全局平均池化 HVX
+- `openhex_hmx_im2col_to_weight_tiles` 1×1 快速路径最后一个不足 32 列的 spatial chunk 原为逐元素标量
+  回退（S=28x28/14x14/7x7、SSD 150x150/75x75/... 等所有非 32 倍数空间尺寸都命中）；
+  改为向量加载 + lane 掩码清零（仅最后一通道用 32 元素标量 tile），HMX 多算的无效列由 unpack n_valid 丢弃。
+- `store_row_f32` 部分列写由标量循环改为 `hvx_vec_store_u` 掩码向量写，消除 unpack 每行末尾标量写。
+- `op_global_avgpool` 与 `op_pool2d` 全局 AveragePool 特化改用 `hvx_reduce_sum_f32`。
+- 真机（默认 FP16 + chain，warmup2/runs10）：
+  mnist **0.368ms**、mobilenetv2 **30.96ms**、squeezenet **12.6–14.8ms**（avgpool 后 ~12.6ms）、
+  resnet50_v2 **80.08ms**、ssd_mobilenetv1 **71.31ms**；所有精度与 D golden 一致（SqueezeNet avgpool
+  求和顺序变化使 max_abs 1.0327e-2→1.0320e-2，cos 0.99999994 不变）。

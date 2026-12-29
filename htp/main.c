@@ -905,6 +905,27 @@ static void op_pool2d(const openhex_htp_desc_t *d, int is_avg) {
   if (!is_avg && op_pool2d_max_hvx(d)) return;
   int64_t N = d->idims[0], C = d->idims[1], H = d->idims[2], W = d->idims[3];
   int64_t OH = d->odims[2], OW = d->odims[3];
+  if (is_avg && OH == 1 && OW == 1 && d->attrs[0] == H && d->attrs[1] == W &&
+      d->attrs[4] == 0 && d->attrs[5] == 0) {
+    const float *x = fptr(d->ptr[0]);
+    float *out = fptr_mut(d->ptr[1]);
+    const int64_t HW = H * W;
+    for (int64_t n = 0; n < N; ++n) {
+      for (int64_t c = 0; c < C; ++c) {
+        const float *xp = x + ((n * C + c) * H) * W;
+        float r = hvx_reduce_sum_f32((const uint8_t *) xp, (int) HW) / (float) HW;
+        if (d->attrs[9] == 1) {
+          r = r * fptr(d->ptr[4])[c] + (d->ptr[5] ? fptr(d->ptr[5])[c] : 0.0f);
+        }
+        if (d->attrs[10] == 1) {
+          if (r < d->fattr[2]) r = d->fattr[2];
+          if (r > d->fattr[3]) r = d->fattr[3];
+        }
+        out[n * C + c] = r;
+      }
+    }
+    return;
+  }
   int64_t KH = d->attrs[0], KW = d->attrs[1];
   int64_t sh = d->attrs[2], sw = d->attrs[3];
   int64_t pt = d->attrs[4], pl = d->attrs[5];
@@ -953,8 +974,7 @@ static void op_global_avgpool(const openhex_htp_desc_t *d) {
   for (int64_t n = 0; n < N; ++n) {
     for (int64_t c = 0; c < C; ++c) {
       const float *xp = x + ((n * C + c) * H) * W;
-      float acc = 0.0f;
-      for (int64_t i = 0; i < HW; ++i) acc += xp[i];
+      float acc = hvx_reduce_sum_f32((const uint8_t *) xp, (int) HW);
       out[n * C + c] = acc / (float)HW;
     }
   }

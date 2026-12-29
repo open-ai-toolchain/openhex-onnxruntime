@@ -43,6 +43,23 @@ static inline void cache_flush(uint64_t va, uint64_t bytes) {
                        QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
 }
 
+
+static inline void hvx_copy_bytes(void *dst, const void *src, size_t bytes) {
+  uint8_t *d = (uint8_t *) dst;
+  const uint8_t *s = (const uint8_t *) src;
+  size_t i = 0;
+  if ((((uintptr_t) d | (uintptr_t) s) & 127u) == 0) {
+    for (; i + 128u <= bytes; i += 128u) {
+      *((HVX_Vector *) (d + i)) = *((const HVX_Vector *) (s + i));
+    }
+  } else {
+    for (; i + 128u <= bytes; i += 128u) {
+      hvx_vmemu(d + i) = hvx_vmemu(s + i);
+    }
+  }
+  if (i < bytes) memcpy(d + i, s + i, bytes - i);
+}
+
 // ---- VTCM + HMX (for HMX kernels) ----
 static uint8_t *g_vtcm_base = NULL;
 static unsigned int g_vtcm_size = 0;
@@ -208,7 +225,7 @@ static void op_copy(const openhex_htp_desc_t *d) {
   int64_t n = d->odims[0] * d->odims[1] * d->odims[2] * d->odims[3];
   const float *in = fptr(d->ptr[0]);
   float *out = fptr_mut(d->ptr[1]);
-  for (int64_t i = 0; i < n; ++i) out[i] = in[i];
+  hvx_copy_bytes(out, in, (size_t) n * sizeof(float));
 }
 
 static inline float bin_apply(int kind, float x, float y) {
@@ -770,8 +787,10 @@ static void op_concat(const openhex_htp_desc_t *d) {
   const float *b = fptr(d->ptr[1]);
   float *out = fptr_mut(d->ptr[2]);
   for (int64_t o = 0; o < outer; ++o) {
-    memcpy(out + o * dims[axis] * inner, a + o * a_dim * inner, (size_t)(a_dim * inner * 4));
-    memcpy(out + (o * dims[axis] + a_dim) * inner, b + o * b_dim * inner, (size_t)(b_dim * inner * 4));
+    hvx_copy_bytes(out + o * dims[axis] * inner, a + o * a_dim * inner,
+                   (size_t) (a_dim * inner * 4));
+    hvx_copy_bytes(out + (o * dims[axis] + a_dim) * inner, b + o * b_dim * inner,
+                   (size_t) (b_dim * inner * 4));
   }
 }
 
@@ -834,7 +853,7 @@ static int op_conv2d_hmx_rowwise(const openhex_htp_desc_t *d) {
         g_conv_taps[kk].kw = kw;
       }
 
-  memcpy(v_A, fptr(d->ptr[1]), wt_bytes);
+  hvx_copy_bytes(v_A, fptr(d->ptr[1]), wt_bytes);
   openhex_hmx_init_identity_scales((__fp16 *) v_sc);
   const float *bias = d->ptr[2] ? fptr(d->ptr[2]) : NULL;
   const float *x = fptr(d->ptr[0]);
@@ -939,7 +958,7 @@ static int op_conv2d_hmx_f16(const openhex_htp_desc_t *d) {
   if (max_chunk == 0) return AEE_EFAILED;
   if (max_chunk > n_ct) max_chunk = n_ct;
 
-  memcpy(v_A, fptr(d->ptr[1]), wt_bytes);
+  hvx_copy_bytes(v_A, fptr(d->ptr[1]), wt_bytes);
   openhex_hmx_init_identity_scales((__fp16 *) v_sc);
   const float *bias = d->ptr[2] ? fptr(d->ptr[2]) : NULL;
   const float *x = fptr(d->ptr[0]);
@@ -995,7 +1014,7 @@ static int op_gemm_hmx_f16(const openhex_htp_desc_t *d) {
   if (max_chunk == 0) return AEE_EFAILED;
   if (max_chunk > n_rt_total) max_chunk = n_rt_total;
 
-  memcpy(v_W, fptr(d->ptr[1]), wt_bytes);
+  hvx_copy_bytes(v_W, fptr(d->ptr[1]), wt_bytes);
   openhex_hmx_init_identity_scales((__fp16 *) v_sc);
   const float *A = fptr(d->ptr[0]);
   const float *C = d->ptr[2] ? fptr(d->ptr[2]) : NULL;
@@ -1096,7 +1115,7 @@ static int op_pack_conv_int(const openhex_htp_desc_t *d, int w4) {
     openhex_w8a8_quantize_rows_f32(v_tiles, v_scales, fptr(d->ptr[0]), Cout, K, v_scr);
   }
   const size_t total = tiles_bytes + scales_bytes;
-  memcpy(fptr_mut(d->ptr[1]), v_tiles, total);
+  hvx_copy_bytes(fptr_mut(d->ptr[1]), v_tiles, total);
   cache_flush(d->ptr[1], total);
   return AEE_SUCCESS;
 }
@@ -1163,7 +1182,7 @@ static int op_conv2d_w8a8(const openhex_htp_desc_t *d, int w4) {
       openhex_w8a8_expand_w4_tiles(v_act, wpacked, n_rt64 * n_kt);
       memcpy(v_asc, wpacked + packed_bytes, scales_bytes);
     } else {
-      memcpy(v_act, wpacked, packed_bytes + scales_bytes);
+      hvx_copy_bytes(v_act, wpacked, packed_bytes + scales_bytes);
     }
   }
   const float *bias = d->ptr[2] ? fptr(d->ptr[2]) : NULL;
@@ -1284,7 +1303,7 @@ static int openhex_run_op_impl(const openhex_htp_desc_t *d) {
       const size_t tiles_bytes = (size_t) ((N + 31u) / 32u) * ((K + 31u) / 32u) * 2048;
       if (!g_vtcm_base || tiles_bytes > g_vtcm_size) return AEE_EFAILED;
       openhex_hmx_pack_f32_weight_to_fp16_tiles((__fp16 *) g_vtcm_base, fptr(d->ptr[0]), N, K);
-      memcpy(fptr_mut(d->ptr[1]), g_vtcm_base, tiles_bytes);
+      hvx_copy_bytes(fptr_mut(d->ptr[1]), g_vtcm_base, tiles_bytes);
       cache_flush(d->ptr[1], tiles_bytes);
       break;
     }
@@ -1296,7 +1315,7 @@ static int openhex_run_op_impl(const openhex_htp_desc_t *d) {
       const size_t tiles_bytes = (size_t) ((M + 31u) / 32u) * ((K + 31u) / 32u) * 2048;
       if (!g_vtcm_base || tiles_bytes > g_vtcm_size) return AEE_EFAILED;
       openhex_hmx_pack_f32_act_to_fp16_tiles((__fp16 *) g_vtcm_base, fptr(d->ptr[0]), M, K);
-      memcpy(fptr_mut(d->ptr[1]), g_vtcm_base, tiles_bytes);
+      hvx_copy_bytes(fptr_mut(d->ptr[1]), g_vtcm_base, tiles_bytes);
       cache_flush(d->ptr[1], tiles_bytes);
       break;
     }
@@ -1354,8 +1373,8 @@ static int openhex_run_op_impl(const openhex_htp_desc_t *d) {
       uint8_t *v_wt = v_act + act_al;
       uint8_t *v_sc = v_wt + wt_al;
       uint8_t *v_out = v_sc + sc_bytes;
-      memcpy(v_act, fptr(d->ptr[0]), act_bytes);
-      memcpy(v_wt, fptr(d->ptr[1]), wt_bytes);
+      hvx_copy_bytes(v_act, fptr(d->ptr[0]), act_bytes);
+      hvx_copy_bytes(v_wt, fptr(d->ptr[1]), wt_bytes);
       if (d->ptr[2]) {
         memcpy(v_sc, fptr(d->ptr[2]), 256);
       } else {

@@ -214,3 +214,12 @@ DSP 内核几乎都依赖：
   | squeezenet | 1680.408 ms | 128.208 | **29.153 ms** | 57.6x |
   | resnet50_v2 | 30172.028 ms | 311.666 | **176.239 ms** | 171.2x |
   | ssd_mobilenetv1 | 2951.490 ms | 308.087 | **114.876 ms** | 25.7x |
+
+## M4b（2026-12-29）：HVX 128B 对齐向量拷贝替代 memcpy（权重/激活 staging、Copy、Concat）
+- 新增 `hvx_copy_bytes`（128B 对齐 HVX 向量 load/store，非对齐回退 vmemu + 尾部 memcpy）；
+  用于 FP16/W8 conv 权重 DDR→VTCM staging、Gemm、prepack 输出、Reshape/Copy、Concat。
+- 真机结果（默认 FP16 + chain，warmup2/runs10，精度与 D golden 完全一致）：
+  mnist **0.367 ms**、mobilenetv2 **52.95 ms**、squeezenet **22.19 ms**、
+  resnet50_v2 **127.32 ms**、ssd_mobilenetv1 **99.47 ms**（相比 M4 分别 -7%/-5.5%/-24%/-28%/-14%）。
+- 下一步：Conv 计算优化（rowwise 多行批处理减少 core_dot 调用、depthwise 3x3 特化、双缓冲权重），
+  以及 Conv+Clip/Relu 融合减少 elementwise 读写；不再构建 Hexagon-MLIR，只借鉴其 tiling/double-buffer 思路。

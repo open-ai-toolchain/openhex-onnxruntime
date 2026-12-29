@@ -237,12 +237,12 @@ static inline void store_row_f32(float *dst, HVX_Vector v, uint32_t n) {
 // [row_tile][col_tile][1024 fp16], 16 row-pair vectors per tile.
 // Optional per-row bias (Conv: per output channel) or per-column bias (Gemm).
 // ---------------------------------------------------------------------------
-void openhex_hmx_unpack_tiles_f32(float *out, const __fp16 *tiles,
-                                  uint32_t M_valid, uint32_t N_valid, uint32_t N_padded,
-                                  uint32_t dst_ld, uint32_t col_offset,
-                                  const float *row_bias, const float *col_bias) {
+void openhex_hmx_unpack_tiles_f32_sub(float *out, const __fp16 *tiles,
+                                      uint32_t M_valid, uint32_t N_valid, uint32_t N_padded_row,
+                                      uint32_t dst_ld, uint32_t col_offset,
+                                      uint32_t tile_col_start, uint32_t tile_col_stride,
+                                      const float *row_bias, const float *col_bias) {
     if (M_valid == 0 || N_valid == 0) return;
-    const uint32_t n_col_tiles = N_padded / 32;
     const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00);
 
     for (uint32_t r = 0; r < M_valid; r += 2) {
@@ -254,9 +254,10 @@ void openhex_hmx_unpack_tiles_f32(float *out, const __fp16 *tiles,
         const HVX_Vector vrb0 = row_bias ? hvx_vec_splat_f32(row_bias[row0]) : Q6_V_vzero();
         const HVX_Vector vrb1 = (row_bias && has1) ? hvx_vec_splat_f32(row_bias[row1]) : Q6_V_vzero();
 
-        for (uint32_t c = 0; c < N_padded; c += 32) {
+        for (uint32_t c = 0; c < N_padded_row; c += 32) {
             if (c >= N_valid) break;
-            const __fp16 *tile = tiles + ((size_t) rt * n_col_tiles + (c / 32)) * HMX_TILE_ELMS;
+            const __fp16 *tile = tiles +
+                ((size_t) rt * tile_col_stride + tile_col_start + (c / 32)) * HMX_TILE_ELMS;
             HVX_Vector v = ((const HVX_Vector *) tile)[rpair];
             HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(v, one);
             HVX_Vector o0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
@@ -291,7 +292,14 @@ void openhex_hmx_unpack_tiles_f32(float *out, const __fp16 *tiles,
     asm volatile("syncht" ::: "memory");
 }
 
-// ---------------------------------------------------------------------------
+void openhex_hmx_unpack_tiles_f32(float *out, const __fp16 *tiles,
+                                  uint32_t M_valid, uint32_t N_valid, uint32_t N_padded,
+                                  uint32_t dst_ld, uint32_t col_offset,
+                                  const float *row_bias, const float *col_bias) {
+    openhex_hmx_unpack_tiles_f32_sub(out, tiles, M_valid, N_valid, N_padded, dst_ld,
+                                     col_offset, 0, N_padded / 32u, row_bias, col_bias);
+}
+
 // Direct im2col: NCHW fp32 input -> HMX weight-tile layout [chunk_n][K_padded].
 // Rows of the matrix are output spatial positions (spatial_start + n), columns
 // are K = Cin*KH*KW in weight order [Cin][KH][KW]. Spatial and K are

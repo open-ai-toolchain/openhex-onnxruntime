@@ -426,6 +426,16 @@ static inline HVX_Vector dw_load(const float *p, uint32_t sw) {
   return Q6_V_lo_W(Q6_W_vdeal_VVR(hi, lo, -4));
 }
 
+static inline HVX_Vector dw_mpy_add3(HVX_Vector acc,
+                                     HVX_Vector x0, HVX_Vector w0,
+                                     HVX_Vector x1, HVX_Vector w1,
+                                     HVX_Vector x2, HVX_Vector w2) {
+  const HVX_Vector p01 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0, w0),
+                                                  Q6_Vqf32_vmpy_VsfVsf(x1, w1));
+  const HVX_Vector p2 = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(x2, w2));
+  return Q6_Vqf32_vadd_Vqf32Vqf32(p01, p2);
+}
+
 static int op_depthwise_conv_hvx(const openhex_htp_desc_t *d) {
   const int64_t N = d->idims[0], Cin = d->idims[1], H = d->idims[2], W = d->idims[3];
   const int64_t Cout = d->kdims[0], KH = d->kdims[2], KW = d->kdims[3];
@@ -441,11 +451,13 @@ static int op_depthwise_conv_hvx(const openhex_htp_desc_t *d) {
   if (KH < 1 || KW < 1 || KH * KW > 16) return 0;
   if (W <= 0 || OW <= 0 || OH <= 0) return 0;
   const uint32_t Hpad = (uint32_t) (H + pt + pb);
-  uint32_t need = DW_PAD_OFF + (uint32_t) W;
-  uint32_t need2 = DW_PAD_OFF + (uint32_t) ((OW - 1) * sw + (KW - 1) - (int32_t) pl) +
-                   (sw == 2 ? 64u : 32u) + 1u;
+  const uint32_t owpad = ((uint32_t) OW + 31u) & ~31u;
+  int64_t need = (int64_t) DW_PAD_OFF + W;
+  int64_t need2 = (int64_t) DW_PAD_OFF + (int64_t) ((owpad - 1u) * sw) - (int64_t) pl +
+                  (KW - 1) + (sw == 2u ? 64 : 32) + 1;
   if (need2 > need) need = need2;
-  const uint32_t row_stride = (need + 31u) & ~31u;
+  if (need < 0) need = 0;
+  const uint32_t row_stride = (uint32_t) (((uint64_t) need + 31u) & ~(uint64_t) 31u);
   const size_t plane_floats = (size_t) Hpad * row_stride;
   if (plane_floats * sizeof(float) > g_vtcm_size) return 0;
 
@@ -485,22 +497,61 @@ static int op_depthwise_conv_hvx(const openhex_htp_desc_t *d) {
       }
     }
     asm volatile("syncht" ::: "memory");
-    for (int64_t oh = 0; oh < OH; ++oh) {
-      float *orow = oc + (size_t) oh * OW;
-      for (int64_t ow0 = 0; ow0 < OW; ow0 += 32) {
-        HVX_Vector acc = zero;
-        for (int64_t kh = 0; kh < KH; ++kh) {
-          const float *prow = plane + (size_t) (oh * sh + kh) * row_stride + DW_PAD_OFF +
-                              (size_t) ow0 * sw;
-          for (int64_t kw = 0; kw < KW; ++kw) {
-            const float *p = prow + kw - (int64_t) pl;
-            const HVX_Vector vx = dw_load(p, sw);
-            acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(vx, wv[kh * KW + kw]));
+    if (KH == 3 && KW == 3 && sh == 1 && sw == 1 && pl == 1 && pt == 1) {
+      for (int64_t oh = 0; oh < OH; ++oh) {
+        float *orow = oc + (size_t) oh * OW;
+        for (int64_t ow0 = 0; ow0 < OW; ow0 += 32) {
+          HVX_Vector acc = zero;
+          for (int64_t kh = 0; kh < 3; ++kh) {
+            const float *row = plane + (size_t) (oh + kh) * row_stride + DW_PAD_OFF + ow0;
+            const HVX_Vector pv = hvx_vmem(row - 32);
+            const HVX_Vector cv = hvx_vmem(row);
+            const HVX_Vector nv = hvx_vmem(row + 32);
+            const HVX_Vector lv = Q6_V_valign_VVR(cv, pv, 124);
+            const HVX_Vector rv = Q6_V_valign_VVR(nv, cv, 4);
+            acc = dw_mpy_add3(acc, lv, wv[kh * 3 + 0], cv, wv[kh * 3 + 1], rv, wv[kh * 3 + 2]);
           }
+          HVX_Vector res = hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(acc), vb);
+          const uint32_t n = (uint32_t) ((OW - ow0 < 32) ? (OW - ow0) : 32);
+          hvx_vec_store_u(orow + ow0, n * 4u, res);
         }
-        HVX_Vector res = hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(acc), vb);
-        const uint32_t n = (uint32_t) ((OW - ow0 < 32) ? (OW - ow0) : 32);
-        hvx_vec_store_u(orow + ow0, n * 4u, res);
+      }
+    } else if (KH == 3 && KW == 3 && sh == 2 && sw == 2 && pl == 1 && pt == 1) {
+      for (int64_t oh = 0; oh < OH; ++oh) {
+        float *orow = oc + (size_t) oh * OW;
+        for (int64_t ow0 = 0; ow0 < OW; ow0 += 32) {
+          HVX_Vector acc = zero;
+          for (int64_t kh = 0; kh < 3; ++kh) {
+            const float *row = plane + (size_t) (2 * oh + kh) * row_stride + DW_PAD_OFF +
+                               (size_t) ow0 * 2;
+            const HVX_Vector lv = dw_load(row - 1, 2);
+            const HVX_Vector cv = dw_load(row, 2);
+            const HVX_Vector rv = dw_load(row + 1, 2);
+            acc = dw_mpy_add3(acc, lv, wv[kh * 3 + 0], cv, wv[kh * 3 + 1], rv, wv[kh * 3 + 2]);
+          }
+          HVX_Vector res = hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(acc), vb);
+          const uint32_t n = (uint32_t) ((OW - ow0 < 32) ? (OW - ow0) : 32);
+          hvx_vec_store_u(orow + ow0, n * 4u, res);
+        }
+      }
+    } else {
+      for (int64_t oh = 0; oh < OH; ++oh) {
+        float *orow = oc + (size_t) oh * OW;
+        for (int64_t ow0 = 0; ow0 < OW; ow0 += 32) {
+          HVX_Vector acc = zero;
+          for (int64_t kh = 0; kh < KH; ++kh) {
+            const float *prow = plane + (size_t) (oh * sh + kh) * row_stride + DW_PAD_OFF +
+                                (size_t) ow0 * sw;
+            for (int64_t kw = 0; kw < KW; ++kw) {
+              const float *p = prow + kw - (int64_t) pl;
+              const HVX_Vector vx = dw_load(p, sw);
+              acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(vx, wv[kh * KW + kw]));
+            }
+          }
+          HVX_Vector res = hvx_vec_add_f32_f32(Q6_Vsf_equals_Vqf32(acc), vb);
+          const uint32_t n = (uint32_t) ((OW - ow0 < 32) ? (OW - ow0) : 32);
+          hvx_vec_store_u(orow + ow0, n * 4u, res);
+        }
       }
     }
     asm volatile("syncht" ::: "memory");
@@ -834,9 +885,15 @@ static int op_conv2d_hmx_rowwise(const openhex_htp_desc_t *d) {
   const size_t wt_bytes = (size_t) n_rt * n_kt * 2048;
   const size_t scratch_bytes = (size_t) rows * row_stride * sizeof(float);
   const size_t scratch_al = (scratch_bytes + 2047u) & ~(size_t) 2047u;
-  const size_t b_bytes = (size_t) n_col_row * n_kt * 2048;
-  const size_t o_bytes = (size_t) n_rt * n_col_row * 2048;
-  if (sc_bytes + wt_bytes + scratch_al + b_bytes + o_bytes > g_vtcm_size) return AEE_EFAILED;
+  const size_t b_row_bytes = (size_t) n_col_row * n_kt * 2048;
+  const size_t o_row_bytes = (size_t) n_rt * n_col_row * 2048;
+  const size_t fixed_bytes = sc_bytes + wt_bytes + scratch_al;
+  if (fixed_bytes + b_row_bytes + o_row_bytes > g_vtcm_size) return AEE_EFAILED;
+  uint32_t max_rows = (uint32_t) ((g_vtcm_size - fixed_bytes) / (b_row_bytes + o_row_bytes));
+  if (max_rows > (uint32_t) OH) max_rows = (uint32_t) OH;
+  if (max_rows > 16u) max_rows = 16u;
+  if (max_rows == 0u) return AEE_EFAILED;
+  const size_t b_bytes = (size_t) max_rows * b_row_bytes;
 
   uint8_t *v_sc = g_vtcm_base;
   uint8_t *v_A = v_sc + sc_bytes;
@@ -867,52 +924,63 @@ static int op_conv2d_hmx_rowwise(const openhex_htp_desc_t *d) {
   compute_res_hmx_mutex_t m;
   int use_lock2 = 0;
   if (openhex_hmx_lock(&m, &use_lock2) != 0) return AEE_EFAILED;
-  for (uint32_t oh = 0; oh < (uint32_t) OH; ++oh) {
-    // Copy / zero each (ci, kh) input row for this output row.
-    for (uint32_t kh = 0; kh < (uint32_t) KH; ++kh) {
-      const int32_t ih = (int32_t) (oh * sh + kh) - (int32_t) pt;
-      for (uint32_t ci = 0; ci < (uint32_t) Cin; ++ci) {
-        float *dst = v_rows + (size_t) (ci * (uint32_t) KH + kh) * row_stride + CONV_PAD_OFF;
-        uint32_t i = 0;
-        if (ih >= 0 && ih < (int32_t) H) {
-          const float *src = x + ((size_t) ci * H + (size_t) ih) * W;
-          for (; i + 32 <= (uint32_t) W; i += 32) {
-            *((HVX_Vector *) (dst + i)) = hvx_vmemu(src + i);
+  for (uint32_t oh0 = 0; oh0 < (uint32_t) OH; oh0 += max_rows) {
+    uint32_t R = (uint32_t) OH - oh0;
+    if (R > max_rows) R = max_rows;
+    for (uint32_t rr = 0; rr < R; ++rr) {
+      const uint32_t oh = oh0 + rr;
+      // Copy / zero each (ci, kh) input row for this output row.
+      for (uint32_t kh = 0; kh < (uint32_t) KH; ++kh) {
+        const int32_t ih = (int32_t) (oh * sh + kh) - (int32_t) pt;
+        for (uint32_t ci = 0; ci < (uint32_t) Cin; ++ci) {
+          float *dst = v_rows + (size_t) (ci * (uint32_t) KH + kh) * row_stride + CONV_PAD_OFF;
+          uint32_t i = 0;
+          if (ih >= 0 && ih < (int32_t) H) {
+            const float *src = x + ((size_t) ci * H + (size_t) ih) * W;
+            for (; i + 32 <= (uint32_t) W; i += 32) {
+              *((HVX_Vector *) (dst + i)) = hvx_vmemu(src + i);
+            }
+            for (; i < (uint32_t) W; ++i) dst[i] = src[i];
+          } else {
+            for (; i + 32 <= (uint32_t) W; i += 32) *((HVX_Vector *) (dst + i)) = zero;
+            for (; i < (uint32_t) W; ++i) dst[i] = 0.0f;
           }
-          for (; i < (uint32_t) W; ++i) dst[i] = src[i];
-        } else {
-          for (; i + 32 <= (uint32_t) W; i += 32) *((HVX_Vector *) (dst + i)) = zero;
-          for (; i < (uint32_t) W; ++i) dst[i] = 0.0f;
         }
       }
-    }
-    // Build the im2col B tiles for this output row.
-    for (uint32_t ct = 0; ct < n_col_row; ++ct) {
-      const uint32_t ow0 = ct * 32u;
-      for (uint32_t kt = 0; kt < n_kt; ++kt) {
-        __fp16 *tile = (__fp16 *) (v_B + ((size_t) ct * n_kt + kt) * 2048);
-        for (uint32_t p = 0; p < 16; ++p) {
-          const uint32_t k0 = kt * 32u + 2u * p;
-          const uint32_t k1 = k0 + 1u;
-          HVX_Vector v0 = zero, v1 = zero;
-          const uint32_t base = CONV_PAD_OFF + ow0 * sw - pl;
-          if (k0 < K) {
-            const float *p0 = v_rows + g_conv_taps[k0].rowoff + base + g_conv_taps[k0].kw;
-            v0 = conv_load_sw(p0, sw);
+      // Build the im2col B tiles for this output row into its subrange of
+      // the batched column tiles.
+      for (uint32_t ct = 0; ct < n_col_row; ++ct) {
+        const uint32_t ow0 = ct * 32u;
+        const uint32_t gct = rr * n_col_row + ct;
+        for (uint32_t kt = 0; kt < n_kt; ++kt) {
+          __fp16 *tile = (__fp16 *) (v_B + ((size_t) gct * n_kt + kt) * 2048);
+          for (uint32_t p = 0; p < 16; ++p) {
+            const uint32_t k0 = kt * 32u + 2u * p;
+            const uint32_t k1 = k0 + 1u;
+            HVX_Vector v0 = zero, v1 = zero;
+            const uint32_t base = CONV_PAD_OFF + ow0 * sw - pl;
+            if (k0 < K) {
+              const float *p0 = v_rows + g_conv_taps[k0].rowoff + base + g_conv_taps[k0].kw;
+              v0 = conv_load_sw(p0, sw);
+            }
+            if (k1 < K) {
+              const float *p1 = v_rows + g_conv_taps[k1].rowoff + base + g_conv_taps[k1].kw;
+              v1 = conv_load_sw(p1, sw);
+            }
+            *((HVX_Vector *) (tile + p * 64)) = hvx_vec_f32_to_f16_shuff(v0, v1);
           }
-          if (k1 < K) {
-            const float *p1 = v_rows + g_conv_taps[k1].rowoff + base + g_conv_taps[k1].kw;
-            v1 = conv_load_sw(p1, sw);
-          }
-          *((HVX_Vector *) (tile + p * 64)) = hvx_vec_f32_to_f16_shuff(v0, v1);
         }
       }
     }
     asm volatile("syncht" ::: "memory");
     openhex_hmx_gemm_fp16((__fp16 *) v_out, (const __fp16 *) v_A, (const __fp16 *) v_B,
-                          (const __fp16 *) v_sc, n_rt, n_col_row, n_kt);
-    openhex_hmx_unpack_tiles_f32(out, (const __fp16 *) v_out, M, (uint32_t) OW,
-                                 n_col_row * 32u, S, oh * (uint32_t) OW, bias, NULL);
+                          (const __fp16 *) v_sc, n_rt, R * n_col_row, n_kt);
+    for (uint32_t rr = 0; rr < R; ++rr) {
+      const uint32_t oh = oh0 + rr;
+      openhex_hmx_unpack_tiles_f32_sub(out, (const __fp16 *) v_out, M, (uint32_t) OW,
+                                       n_col_row * 32u, S, oh * (uint32_t) OW,
+                                       rr * n_col_row, R * n_col_row, bias, NULL);
+    }
   }
   openhex_hmx_unlock(&m, use_lock2);
   return AEE_SUCCESS;

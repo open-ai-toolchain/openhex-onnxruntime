@@ -223,3 +223,18 @@ DSP 内核几乎都依赖：
   resnet50_v2 **127.32 ms**、ssd_mobilenetv1 **99.47 ms**（相比 M4 分别 -7%/-5.5%/-24%/-28%/-14%）。
 - 下一步：Conv 计算优化（rowwise 多行批处理减少 core_dot 调用、depthwise 3x3 特化、双缓冲权重），
   以及 Conv+Clip/Relu 融合减少 elementwise 读写；不再构建 Hexagon-MLIR，只借鉴其 tiling/double-buffer 思路。
+
+## M5（2026-12-29）：Conv 计算优化（depthwise 3x3 特化 + rowwise FP16 conv 多行 batching）
+- `op_depthwise_conv_hvx`：
+  - 修正 plane row_stride 按 OWpad 留足 padding 尾部；k3x3 stride1 pad1 特化用对齐 3-vector load +
+    `Q6_V_valign_VVR` 左右邻移位 + `dw_mpy_add3`（避免 9 次非对齐 VTCM load 和运行时循环）；
+  - k3x3 stride2 pad2 路径特化 + 3-tap helper；其它 kernel 走通用路径。
+  - MobileNetV2 52.95→**41.88 ms**（-21%），SSD 99.47→**90.44 ms**（-9%），精度不变。
+- `op_conv2d_hmx_rowwise`：多个输出行打包进一次 HMX GEMM（按 VTCM 预算取 R<=16 行，
+  B tiles 与输出 tiles 按 [row_local*n_col_row+ct] 子区间布局），新增 `openhex_hmx_unpack_tiles_f32_sub`
+  按 column-tile 子区间 unpack；ResNet 3x3 大行数减少 core_dot 调用。
+- 真机最终（默认 FP16 + chain，warmup2/runs10）：
+  mnist **0.49 ms**、mobilenetv2 **41.88 ms**、squeezenet **22.48 ms**、
+  resnet50_v2 **126.56 ms**、ssd_mobilenetv1 **90.44 ms**；max_abs/cos 与 D golden 保持一致。
+- 下一步：Conv/BN 后接 Clip/Relu 的 epilogue 融合（省掉 MobileNet 17ms Clip / SSD 25ms Clip /
+  ResNet 26ms Relu / 26ms BN 的读写），以及 1x1 pointwise conv 的权重预取/双缓冲。

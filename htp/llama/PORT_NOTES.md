@@ -253,3 +253,32 @@ DSP 内核几乎都依赖：
   - MNIST 0.42 ms。
 - 下一步：1×1 pointwise conv 权重复用/预取（VTCM 常驻缓存或 DMA 双缓冲）与剩余 ResNet 大 3x3/1x1 conv；
   之后刷新 device_v02 报告/profile JSON。
+
+## M7（2026-12-29）：权重常驻缓存 + depthwise 激活融合 + BN epilogue 折叠 + rowwise 尾部向量化
+- **VTCM 权重常驻缓存**（`wcache_acquire`）：HMX FP16 1x1 与 rowwise conv 的 prepacked 权重 tile
+  首次从 DDR 拷入 VTCM 顶部向下分配的 2KB 对齐区域（预算 6MB），后续推理命中直接复用，
+  不再重复拷贝；当新权重无法与当前缓存共存时整体清空回退到普通布局。
+  MobileNetV2 权重 4.27MB、SqueezeNet 2.55MB 全部可常驻。
+- **depthwise + Clip/Relu 融合**：`FuseActivationEpilogues` 加入 `CONV2D_F32`（depthwise HVX 路径）；
+  `op_depthwise_conv_hvx` 在写回前应用 clamp，并对 BN 折叠（attrs[9]）按通道缩放权重/偏置。
+  之前 MobileNet 17 个、SSD 13 个挂在 depthwise 后的 Clip 未融合（~7ms / ~9ms），现已消除。
+- **BN 折叠到 producer epilogue**（`ort_htp_plan.cc` 预扫描，宿主侧由 BN 参数预计算 scale/shift）：
+  - 单消费者：producer 直接写 BN 输出 tensor（attrs[9]=1），BN 节点删除；
+    支持 Conv（HMX/W8/F32，ptr[4]=scale，ptr[2]=folded bias/shift）、binary Add/Sub/Mul/Div、
+    MaxPool（HVX 与标量路径均支持，ptr[4]=scale, ptr[5]=shift）。
+  - 双消费者（ResNet residual Add 输出还被 skip 连接使用）：保留原始 Add 输出并新增 BN epilogue
+    输出（attrs[9]=2, ptr[6]=epilogue out），一次读入同时写原输出和 BN(+clamp) 输出；
+    `epilogue_producer` 映射让 `FuseActivationEpilogues` 能把后续 Relu/Clip 继续融进该 epilogue，
+    且 clamp 只作用于 epilogue 输出。ResNet 18 个 BN 中 17 个折叠（剩余输入 BN），节点 91→75。
+- **rowwise 输入行拷贝尾部向量化**：输入宽度 W 非 32 倍数时（ResNet W=56/28/14 等）原标量尾部拷贝
+  （每行最多 24 个标量 × Cin × OH）是主要瓶颈；改为 `hvx_vec_store_u(dst, rem*4, hvx_vmemu(src))`
+  掩码向量写（仅最后 tensor 边界行回退标量），越界行用掩码零向量写。
+  **ResNet50-v2 128.8 → 100.4 ms（-22%）**，精度不变。
+- 真机（默认 FP16 + chain，warmup2/runs10）：mnist ~0.39–0.43ms、mobilenetv2 **37.26ms**、
+  squeezenet **19.34ms**、resnet50_v2 **100.36ms**、ssd_mobilenetv1 **82.9–88.7ms**（手机热态有波动，
+  比 M6 的 84.6ms 持平/略好）；所有模型 max_abs/cos 与 D golden 一致，argmax 一致。
+- 踩坑记录：v73（__HVX_ARCH__ < 79）没有直接 Vsf 算术，`Q6_Vqf32_equals_Vsf` 与 `Q6_Vqf32_vmpy_Vqf32Vqf32`
+  在 v73 上的行为与 qf32 期望不一致，尝试用 qf32 链式乘加会破坏精度且没有提速，已回退为
+  `hvx_vec_mul_f32_f32` + `hvx_vec_add_f32_f32`。
+- 下一步：1x1 stride1 im2col 最后 partial chunk（S 非 32 倍数）标量回退向量化；SSD 剩余 depthwise 优化；
+  Conv 大 3x3（im2col 行复用/多输出行共享 scratch）；刷新 device_v02 报告。

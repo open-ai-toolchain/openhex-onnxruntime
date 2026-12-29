@@ -30,7 +30,10 @@ void FuseActivationEpilogues(HtpGraphPlan& plan) {
   std::unordered_map<std::string, int> consumers;
   for (const auto& n : plan.nodes) {
     for (const auto& pname : n.ptr_names) {
-      if (!pname.empty() && pname != n.out_name) consumers[pname]++;
+      if (pname.empty() || pname == n.out_name) continue;
+      auto eit = plan.epilogue_producer.find(pname);
+      if (eit != plan.epilogue_producer.end() && eit->second == n.out_name) continue;
+      consumers[pname]++;
     }
   }
   std::unordered_set<std::string> graph_outs(plan.output_names.begin(), plan.output_names.end());
@@ -41,12 +44,23 @@ void FuseActivationEpilogues(HtpGraphPlan& plan) {
     const std::string in_name = node.ptr_names[0];
     if (in_name.empty()) continue;
     auto pit = out_idx.find(in_name);
-    if (pit == out_idx.end() || pit->second == i) continue;
-    HtpNodePlan& prod = plan.nodes[pit->second];
+    size_t prod_idx = plan.nodes.size();
+    if (pit != out_idx.end()) {
+      prod_idx = pit->second;
+    } else {
+      auto eit = plan.epilogue_producer.find(in_name);
+      if (eit != plan.epilogue_producer.end()) {
+        auto oit = out_idx.find(eit->second);
+        if (oit != out_idx.end()) prod_idx = oit->second;
+      }
+    }
+    if (prod_idx >= plan.nodes.size() || prod_idx == i) continue;
+    HtpNodePlan& prod = plan.nodes[prod_idx];
     if (prod.desc.attrs[10] == 1) continue;
     bool ok = false;
     switch (prod.desc.op) {
       case OPENHEX_HTP_OP_CONV2D_HMX_F16:
+      case OPENHEX_HTP_OP_CONV2D_F32:
       case OPENHEX_HTP_OP_GEMM_HMX_F16:
       case OPENHEX_HTP_OP_BATCHNORM_F32:
       case OPENHEX_HTP_OP_ADD_F32:

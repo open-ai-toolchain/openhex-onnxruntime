@@ -49,6 +49,7 @@ struct HtpGraphPlan {
   std::vector<HtpPrepackPlan> prepack_nodes;
   std::vector<HtpNodePlan> nodes;
   std::unordered_map<std::string, std::string> tensor_alias;  // fused epilogue output -> producer output
+  std::unordered_map<std::string, std::string> epilogue_producer;  // dual-output epilogue tensor -> producer out_name
   std::unordered_map<std::string, HtpTensorPlan> tensors;
   std::vector<std::pair<std::string, int>> runtime_inputs;  // tensor name, fused-node input index
   std::vector<std::string> output_names;

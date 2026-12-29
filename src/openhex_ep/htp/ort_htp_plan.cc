@@ -2,11 +2,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "core/graph/graph.h"
@@ -342,9 +345,160 @@ bool IsOrtHtpNodeSupported(const Node& node) {
 std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const Node& fused_node) {
   auto plan = std::make_shared<HtpGraphPlan>();
 
+  // Fold producer -> BatchNormalization (Conv, binary, pool) into a per-output-
+  // channel affine epilogue on the producer. BN itself is dropped and the
+  // producer writes directly to the BN output tensor. For Conv the BN bias is
+  // folded into ptr[2] (row bias); for other producers ptr[4]=scale, ptr[5]=shift.
+  struct BnFoldInfo {
+    std::string scale_name;
+    std::string shift_name;
+    std::string bn_out_name;
+    bool dual = false;
+  };
+  std::unordered_map<const Node*, BnFoldInfo> producer_bn;
+  std::unordered_set<const Node*> folded_bn_nodes;
+  {
+    std::unordered_set<std::string> graph_outs;
+    for (const NodeArg* a : graph.GetOutputs()) {
+      if (a && a->Exists()) graph_outs.insert(a->Name());
+    }
+    auto load_vec = [&](const std::string& name, int64_t Cout, std::vector<float>& out) -> bool {
+      const TensorProto* tp = graph.GetConstantInitializer(name, true);
+      if (!tp || tp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) return false;
+      if (tp->dims_size() != 1 || tp->dims(0) != Cout) return false;
+      const size_t n = static_cast<size_t>(Cout);
+      out.assign(n, 0.0f);
+      if (tp->raw_data().size() == n * sizeof(float)) {
+        std::memcpy(out.data(), tp->raw_data().data(), n * sizeof(float));
+        return true;
+      }
+      if (static_cast<size_t>(tp->float_data_size()) == n) {
+        for (size_t i = 0; i < n; ++i) out[i] = tp->float_data(static_cast<int>(i));
+        return true;
+      }
+      return false;
+    };
+    for (auto idx : graph.GetNodesInTopologicalOrder()) {
+      const Node* cnode = graph.GetNode(idx);
+      if (!cnode) continue;
+      const std::string op = cnode->OpType();
+      const bool is_conv = (op == "Conv");
+      const bool is_bin = (op == "Add" || op == "Sub" || op == "Mul" || op == "Div");
+      const bool is_pool = (op == "MaxPool" || op == "AveragePool");
+      if (!is_conv && !is_bin && !is_pool) continue;
+      if (cnode->OutputDefs().size() != 1 || !cnode->OutputDefs()[0] ||
+          !cnode->OutputDefs()[0]->Exists()) {
+        continue;
+      }
+      const std::string cname = cnode->OutputDefs()[0]->Name();
+      if (graph_outs.count(cname)) continue;
+      std::vector<int64_t> out_dims;
+      int out_et = 0;
+      if (!GetShapeInfo(cnode->OutputDefs()[0], out_dims, out_et) || out_dims.size() != 4) {
+        continue;
+      }
+      const auto& cins = cnode->InputDefs();
+      int64_t Cout = 0;
+      if (is_conv) {
+        if (cins.size() < 2 || !cins[0] || !cins[0]->Exists() || !cins[1] ||
+            !cins[1]->Exists()) {
+          continue;
+        }
+        const TensorProto* wp = graph.GetConstantInitializer(cins[1]->Name(), true);
+        if (!wp || wp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_FLOAT ||
+            wp->dims_size() != 4) {
+          continue;
+        }
+        std::vector<int64_t> in_dims;
+        int in_et = 0;
+        if (!GetShapeInfo(cins[0], in_dims, in_et) || in_dims.size() != 4) continue;
+        Cout = wp->dims(0);
+      } else if (is_bin) {
+        if (cins.size() != 2 || !cins[0] || !cins[0]->Exists() || !cins[1] ||
+            !cins[1]->Exists()) {
+          continue;
+        }
+        std::vector<int64_t> ad, bd;
+        int aet = 0, bet = 0;
+        if (!GetShapeInfo(cins[0], ad, aet) || !GetShapeInfo(cins[1], bd, bet)) continue;
+        if (ad.size() != 4 || ad != out_dims || bd != out_dims) continue;
+        Cout = out_dims[1];
+      } else {
+        if (cins.size() < 1 || !cins[0] || !cins[0]->Exists()) continue;
+        std::vector<int64_t> id;
+        int iet = 0;
+        if (!GetShapeInfo(cins[0], id, iet) || id.size() != 4) continue;
+        Cout = out_dims[1];
+      }
+      if (Cout <= 0) continue;
+      auto cons = graph.GetConsumerNodes(cname);
+      const Node* bn = nullptr;
+      bool dual = false;
+      if (is_bin && cons.size() == 2) {
+        for (const Node* c : cons) {
+          if (c && c->OpType() == "BatchNormalization") {
+            if (bn) { bn = nullptr; break; }
+            bn = c;
+          }
+        }
+        if (bn) dual = true;
+      } else if (cons.size() == 1) {
+        bn = cons[0];
+        if (bn && bn->OpType() != "BatchNormalization") bn = nullptr;
+      }
+      if (!bn) { continue; }
+      const auto& bins = bn->InputDefs();
+      if (bins.size() < 5) continue;
+      if (bn->OutputDefs().size() != 1 || !bn->OutputDefs()[0] ||
+          !bn->OutputDefs()[0]->Exists()) {
+        continue;
+      }
+      if (!bins[0] || bins[0]->Name() != cname) continue;
+      std::vector<float> gamma, beta, mean, var, bias(static_cast<size_t>(Cout), 0.0f);
+      bool ok = load_vec(bins[1]->Name(), Cout, gamma) &&
+                load_vec(bins[2]->Name(), Cout, beta) &&
+                load_vec(bins[3]->Name(), Cout, mean) &&
+                load_vec(bins[4]->Name(), Cout, var);
+      if (!ok) continue;
+      if (is_conv && cins.size() > 2 && cins[2] && cins[2]->Exists()) {
+        if (!load_vec(cins[2]->Name(), Cout, bias)) continue;
+      }
+      const float eps = AttrFloat(*bn, "epsilon", 1e-5f);
+      std::vector<float> scale(static_cast<size_t>(Cout));
+      std::vector<float> shift(static_cast<size_t>(Cout));
+      for (int64_t c = 0; c < Cout; ++c) {
+        const size_t i = static_cast<size_t>(c);
+        const float sc = gamma[i] / std::sqrt(var[i] + eps);
+        scale[i] = sc;
+        shift[i] = (bias[i] - mean[i]) * sc + beta[i];
+      }
+      auto add_const_vec = [&](const std::string& base, const std::vector<float>& vals) {
+        std::string nm = base;
+        while (plan->tensors.count(nm)) nm += "_";
+        HtpTensorPlan tp;
+        tp.orig_shape = {Cout};
+        tp.shape4 = {1, 1, 1, Cout};
+        tp.numel = static_cast<size_t>(Cout);
+        tp.is_float = true;
+        tp.is_initializer = true;
+        tp.init_data.resize(tp.numel * sizeof(float));
+        std::memcpy(tp.init_data.data(), vals.data(), tp.numel * sizeof(float));
+        plan->tensors.emplace(nm, std::move(tp));
+        return nm;
+      };
+      BnFoldInfo info;
+      info.dual = dual;
+      info.scale_name = add_const_vec(cnode->Name() + "__bn_scale", scale);
+      info.shift_name = add_const_vec(cnode->Name() + "__bn_shift", shift);
+      info.bn_out_name = bn->OutputDefs()[0]->Name();
+      producer_bn.emplace(cnode, std::move(info));
+      folded_bn_nodes.insert(bn);
+    }
+  }
   for (auto idx : graph.GetNodesInTopologicalOrder()) {
     const Node* node = graph.GetNode(idx);
     if (!node) continue;
+    if (folded_bn_nodes.count(node)) continue;
     if (!IsSupportedFloatOp(node->OpType())) {
       std::fprintf(stderr, "[openhex][htp] plan: unsupported node %s (%s)\n",
                    node->Name().c_str(), node->OpType().c_str());
@@ -393,6 +547,34 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       return nm;
     };
     HtpTensorPlan* in0 = ensure_input(0);
+
+    bool bn_fold = false;
+    std::string bn_shift_name;
+    auto bnit = producer_bn.find(node);
+    if (bnit != producer_bn.end()) {
+      bn_fold = true;
+      bn_shift_name = bnit->second.shift_name;
+      const std::string& bn_out = bnit->second.bn_out_name;
+      if (!EnsureTensor(*plan, graph, bn_out)) return nullptr;
+      if (bnit->second.dual) {
+        // Keep the raw producer output for the other consumer and write the
+        // BN (+ fused clamp) result to a second output tensor.
+        d.attrs[9] = 2;
+        ptr(4, bnit->second.scale_name);
+        ptr(5, bn_shift_name);
+        ptr(6, bn_out);
+        plan->epilogue_producer[bn_out] = out_name;
+      } else {
+        if (out_name != bn_out) {
+          plan->tensors.erase(out_name);
+          out_name = bn_out;
+          np.out_name = out_name;
+        }
+        d.attrs[9] = 1;
+        ptr(4, bnit->second.scale_name);
+        if (op != "Conv") ptr(5, bn_shift_name);
+      }
+    }
 
     if (op == "Reshape" || op == "Flatten" || op == "Squeeze" || op == "Unsqueeze" ||
         op == "Dropout" || op == "Identity") {
@@ -572,7 +754,8 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
         std::string packed = add_packed(node->Name() + (use_w4 ? "__w4_conv_w" : "__w8_conv_w"), w8_bytes);
         ptr(0, input_name(0));
         ptr(1, packed);
-        if (conv_bias) ptr(2, input_name(2));
+        if (bn_fold) ptr(2, bn_shift_name);
+        else if (conv_bias) ptr(2, input_name(2));
         ptr(3, out_name);
         HtpPrepackPlan pp;
         std::memset(&pp.desc, 0, sizeof(pp.desc));
@@ -593,7 +776,8 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
         std::string packed = add_packed(node->Name() + "__hmx_conv_a", wt_bytes);
         ptr(0, input_name(0));
         ptr(1, packed);
-        if (conv_bias) ptr(2, input_name(2));
+        if (bn_fold) ptr(2, bn_shift_name);
+        else if (conv_bias) ptr(2, input_name(2));
         ptr(3, out_name);
         HtpPrepackPlan pp;
         std::memset(&pp.desc, 0, sizeof(pp.desc));
@@ -612,7 +796,8 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
         d.op = OPENHEX_HTP_OP_CONV2D_F32;
         ptr(0, input_name(0));
         ptr(1, input_name(1));
-        if (conv_bias) ptr(2, input_name(2));
+        if (bn_fold) ptr(2, bn_shift_name);
+        else if (conv_bias) ptr(2, input_name(2));
         ptr(3, out_name);
       }
     } else if (op == "MaxPool" || op == "AveragePool") {

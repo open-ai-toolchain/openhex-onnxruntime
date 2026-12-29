@@ -241,7 +241,8 @@ void openhex_hmx_unpack_tiles_f32_sub(float *out, const __fp16 *tiles,
                                       uint32_t M_valid, uint32_t N_valid, uint32_t N_padded_row,
                                       uint32_t dst_ld, uint32_t col_offset,
                                       uint32_t tile_col_start, uint32_t tile_col_stride,
-                                      const float *row_bias, const float *col_bias,
+                                      const float *row_bias, const float *row_scale,
+                                      const float *col_bias,
                                       float clamp_lo, float clamp_hi) {
     const bool do_clamp = clamp_lo < clamp_hi;
     const HVX_Vector v_lo = hvx_vec_splat_f32(clamp_lo);
@@ -257,6 +258,8 @@ void openhex_hmx_unpack_tiles_f32_sub(float *out, const __fp16 *tiles,
         const uint32_t rpair = (r % 32) / 2;
         const HVX_Vector vrb0 = row_bias ? hvx_vec_splat_f32(row_bias[row0]) : Q6_V_vzero();
         const HVX_Vector vrb1 = (row_bias && has1) ? hvx_vec_splat_f32(row_bias[row1]) : Q6_V_vzero();
+        const HVX_Vector vrs0 = row_scale ? hvx_vec_splat_f32(row_scale[row0]) : Q6_V_vzero();
+        const HVX_Vector vrs1 = (row_scale && has1) ? hvx_vec_splat_f32(row_scale[row1]) : Q6_V_vzero();
 
         for (uint32_t c = 0; c < N_padded_row; c += 32) {
             if (c >= N_valid) break;
@@ -266,6 +269,10 @@ void openhex_hmx_unpack_tiles_f32_sub(float *out, const __fp16 *tiles,
             HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(v, one);
             HVX_Vector o0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
             HVX_Vector o1 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
+            if (row_scale) {
+                o0 = hvx_vec_mul_f32_f32(o0, vrs0);
+                if (has1) o1 = hvx_vec_mul_f32_f32(o1, vrs1);
+            }
             if (row_bias) {
                 o0 = hvx_vec_add_f32_f32(o0, vrb0);
                 if (has1) o1 = hvx_vec_add_f32_f32(o1, vrb1);
@@ -303,11 +310,12 @@ void openhex_hmx_unpack_tiles_f32_sub(float *out, const __fp16 *tiles,
 void openhex_hmx_unpack_tiles_f32(float *out, const __fp16 *tiles,
                                   uint32_t M_valid, uint32_t N_valid, uint32_t N_padded,
                                   uint32_t dst_ld, uint32_t col_offset,
-                                  const float *row_bias, const float *col_bias,
+                                  const float *row_bias, const float *row_scale,
+                                  const float *col_bias,
                                   float clamp_lo, float clamp_hi) {
     openhex_hmx_unpack_tiles_f32_sub(out, tiles, M_valid, N_valid, N_padded, dst_ld,
-                                     col_offset, 0, N_padded / 32u, row_bias, col_bias,
-                                     clamp_lo, clamp_hi);
+                                     col_offset, 0, N_padded / 32u, row_bias, row_scale,
+                                     col_bias, clamp_lo, clamp_hi);
 }
 
 // Direct im2col: NCHW fp32 input -> HMX weight-tile layout [chunk_n][K_padded].

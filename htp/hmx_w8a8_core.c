@@ -406,7 +406,8 @@ void openhex_w8a8_decode_out(float *out, uint32_t dst_ld, uint32_t dst_col_off,
                              const uint8_t *out_tiles, uint32_t out_tile_col_tiles,
                              const float *act_scales, const float *wt_scales,
                              uint32_t M, uint32_t N_chunk, uint32_t K,
-                             const float *row_bias, const float *col_bias,
+                             const float *row_bias, const float *row_scale,
+                             const float *col_bias,
                              float clamp_lo, float clamp_hi) {
     const bool do_clamp = clamp_lo < clamp_hi;
     const HVX_Vector v_lo = hvx_vec_splat_f32(clamp_lo);
@@ -441,6 +442,7 @@ void openhex_w8a8_decode_out(float *out, uint32_t dst_ld, uint32_t dst_col_off,
                 const uint32_t row = r + i;
                 if (row >= M) break;
                 HVX_Vector v = (i == 0) ? v0 : (i == 1) ? v1 : (i == 2) ? v2 : v3;
+                if (row_scale) v = hvx_vec_mul_f32_f32(v, hvx_vec_splat_f32(row_scale[row]));
                 if (row_bias) v = hvx_vec_add_f32_f32(v, hvx_vec_splat_f32(row_bias[row]));
                 if (col_bias) {
                     if (ncols == 32u) {

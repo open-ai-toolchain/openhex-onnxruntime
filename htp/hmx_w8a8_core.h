@@ -56,7 +56,8 @@ void openhex_w8a8_decode_out(float *out, uint32_t dst_ld, uint32_t dst_col_off,
                              const uint8_t *out_tiles, uint32_t out_tile_col_tiles,
                              const float *act_scales, const float *wt_scales,
                              uint32_t M, uint32_t N_chunk, uint32_t K,
-                             const float *row_bias, const float *col_bias,
+                             const float *row_bias, const float *row_scale,
+                             const float *col_bias,
                              float clamp_lo, float clamp_hi);
 
 #endif

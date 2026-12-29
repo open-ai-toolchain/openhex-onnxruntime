@@ -406,7 +406,11 @@ void openhex_w8a8_decode_out(float *out, uint32_t dst_ld, uint32_t dst_col_off,
                              const uint8_t *out_tiles, uint32_t out_tile_col_tiles,
                              const float *act_scales, const float *wt_scales,
                              uint32_t M, uint32_t N_chunk, uint32_t K,
-                             const float *row_bias, const float *col_bias) {
+                             const float *row_bias, const float *col_bias,
+                             float clamp_lo, float clamp_hi) {
+    const bool do_clamp = clamp_lo < clamp_hi;
+    const HVX_Vector v_lo = hvx_vec_splat_f32(clamp_lo);
+    const HVX_Vector v_hi = hvx_vec_splat_f32(clamp_hi);
     const uint32_t mc_pad = w8a8_align_up(M, 64u);
     const uint32_t n_kt = w8a8_ceil_div(K, 32u);
     const uint32_t n_groups = w8a8_ceil_div(n_kt, HTP_MM_HMX_W8A8_KGROUP_TILES);
@@ -448,6 +452,7 @@ void openhex_w8a8_decode_out(float *out, uint32_t dst_ld, uint32_t dst_col_off,
                         v = *(const HVX_Vector *) tmp;
                     }
                 }
+                if (do_clamp) v = Q6_Vsf_vmax_VsfVsf(v_lo, Q6_Vsf_vmin_VsfVsf(v_hi, v));
                 hvx_vec_store_u(out + (size_t) row * dst_ld + gcol, ncols * 4u, v);
             }
         }

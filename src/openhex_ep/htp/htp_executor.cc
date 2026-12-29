@@ -1,10 +1,12 @@
 #include "openhex_ep/htp/htp_executor.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_set>
 
 #include "onnxruntime_c_api.h"
 
@@ -22,6 +24,65 @@ bool CheckStatus(const OrtApi* api, OrtStatus* st, const char* what) {
 }
 }  // namespace
 
+void FuseActivationEpilogues(HtpGraphPlan& plan) {
+  std::unordered_map<std::string, size_t> out_idx;
+  for (size_t i = 0; i < plan.nodes.size(); ++i) out_idx[plan.nodes[i].out_name] = i;
+  std::unordered_map<std::string, int> consumers;
+  for (const auto& n : plan.nodes) {
+    for (const auto& pname : n.ptr_names) {
+      if (!pname.empty() && pname != n.out_name) consumers[pname]++;
+    }
+  }
+  std::unordered_set<std::string> graph_outs(plan.output_names.begin(), plan.output_names.end());
+  std::vector<bool> remove(plan.nodes.size(), false);
+  for (size_t i = 0; i < plan.nodes.size(); ++i) {
+    const auto& node = plan.nodes[i];
+    if (node.op_type != "Relu" && node.op_type != "Clip") continue;
+    const std::string in_name = node.ptr_names[0];
+    if (in_name.empty()) continue;
+    auto pit = out_idx.find(in_name);
+    if (pit == out_idx.end() || pit->second == i) continue;
+    HtpNodePlan& prod = plan.nodes[pit->second];
+    if (prod.desc.attrs[10] == 1) continue;
+    bool ok = false;
+    switch (prod.desc.op) {
+      case OPENHEX_HTP_OP_CONV2D_HMX_F16:
+      case OPENHEX_HTP_OP_GEMM_HMX_F16:
+      case OPENHEX_HTP_OP_BATCHNORM_F32:
+      case OPENHEX_HTP_OP_ADD_F32:
+      case OPENHEX_HTP_OP_SUB_F32:
+      case OPENHEX_HTP_OP_MUL_F32:
+      case OPENHEX_HTP_OP_DIV_F32:
+      case OPENHEX_HTP_OP_W8A8_CONV:
+      case OPENHEX_HTP_OP_W4A8_CONV:
+        ok = true;
+        break;
+      default:
+        break;
+    }
+    if (!ok) continue;
+    if (consumers[in_name] != 1) continue;
+    if (graph_outs.count(prod.out_name)) continue;
+    if (plan.tensor_alias.count(node.out_name)) continue;
+    float lo = 0.0f, hi = FLT_MAX;
+    if (node.op_type == "Clip") {
+      lo = node.desc.fattr[0];
+      hi = node.desc.fattr[1];
+    }
+    prod.desc.attrs[10] = 1;
+    prod.desc.fattr[2] = lo;
+    prod.desc.fattr[3] = hi;
+    plan.tensor_alias[node.out_name] = in_name;
+    remove[i] = true;
+  }
+  std::vector<HtpNodePlan> kept;
+  kept.reserve(plan.nodes.size());
+  for (size_t i = 0; i < plan.nodes.size(); ++i) {
+    if (!remove[i]) kept.push_back(std::move(plan.nodes[i]));
+  }
+  plan.nodes = std::move(kept);
+}
+
 bool HtpExecState::Init(HtpSession& session, const HtpGraphPlan& plan) {
   if (initialized) return ok;
   initialized = true;
@@ -34,6 +95,7 @@ bool HtpExecState::Init(HtpSession& session, const HtpGraphPlan& plan) {
   for (const auto& kv : plan.tensors) {
     const auto& t = kv.second;
     if (!t.is_float && t.raw_bytes == 0) continue;
+    if (plan.tensor_alias.count(kv.first)) continue;
     end = AlignUp(end, t.raw_bytes ? size_t{2048} : kTensorAlign);
     rel[kv.first] = end;
     end += t.raw_bytes ? t.raw_bytes : t.numel * sizeof(float);
@@ -49,6 +111,16 @@ bool HtpExecState::Init(HtpSession& session, const HtpGraphPlan& plan) {
     return false;
   }
   for (const auto& kv : rel) offsets[kv.first] = block_base + kv.second;
+  for (const auto& kv : plan.tensor_alias) {
+    std::string target = kv.second;
+    for (int hop = 0; hop < 8; ++hop) {
+      auto ait = plan.tensor_alias.find(target);
+      if (ait == plan.tensor_alias.end()) break;
+      target = ait->second;
+    }
+    auto tit = offsets.find(target);
+    if (tit != offsets.end()) offsets[kv.first] = tit->second;
+  }
   chain_offset = block_base + rel_chain;
   chain_capacity = chain_bytes;
   char* base = static_cast<char*>(session.arena().host);

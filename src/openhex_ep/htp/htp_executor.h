@@ -48,6 +48,7 @@ struct HtpPrepackPlan {
 struct HtpGraphPlan {
   std::vector<HtpPrepackPlan> prepack_nodes;
   std::vector<HtpNodePlan> nodes;
+  std::unordered_map<std::string, std::string> tensor_alias;  // fused epilogue output -> producer output
   std::unordered_map<std::string, HtpTensorPlan> tensors;
   std::vector<std::pair<std::string, int>> runtime_inputs;  // tensor name, fused-node input index
   std::vector<std::string> output_names;
@@ -64,6 +65,10 @@ struct HtpExecState {
 
   bool Init(HtpSession& session, const HtpGraphPlan& plan);
 };
+
+// Fuse Clip/Relu into a producer Conv/Gemm/BN/binary epilogue (sets attrs[10],
+// fattr[2]=lo, fattr[3]=hi and aliases the Clip output tensor).
+void FuseActivationEpilogues(HtpGraphPlan& plan);
 
 // Runtime execution using ORT C API (same C ABI used inside ORT v1.20.1).
 bool ExecuteHtpPlan(const HtpGraphPlan& plan, HtpExecState& state, HtpSession& session,

@@ -766,6 +766,8 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
     plan->output_shapes.push_back(t->orig_shape);
   }
 
+  FuseActivationEpilogues(*plan);
+
   // Compute per-pointer byte sizes and cache-maintenance hints.
   for (auto& np : plan->nodes) {
     for (size_t slot = 0; slot < np.ptr_names.size(); ++slot) {

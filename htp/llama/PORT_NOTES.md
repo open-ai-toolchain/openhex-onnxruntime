@@ -238,3 +238,18 @@ DSP 内核几乎都依赖：
   resnet50_v2 **126.56 ms**、ssd_mobilenetv1 **90.44 ms**；max_abs/cos 与 D golden 保持一致。
 - 下一步：Conv/BN 后接 Clip/Relu 的 epilogue 融合（省掉 MobileNet 17ms Clip / SSD 25ms Clip /
   ResNet 26ms Relu / 26ms BN 的读写），以及 1x1 pointwise conv 的权重预取/双缓冲。
+
+## M6（2026-12-29）：激活 epilogue 融合（Conv/BN/Add + Clip/Relu）
+- Plan 层 `FuseActivationEpilogues`：当 Relu/Clip 的输入仅被该节点消费且 producer 为
+  HMX FP16 Conv/Gemm、W8/W4 Conv、BatchNorm、Add/Sub/Mul/Div 时，把 clamp 参数写入 producer
+  descriptor（attrs[10]=1, fattr[2]=lo, fattr[3]=hi），删除 Clip/Relu 节点，并把其输出 tensor
+  alias 到 producer 输出（`HtpGraphPlan::tensor_alias`，executor 布局跳过 alias 并在 offsets 中解析）。
+- DSP：HMX FP16 unpack（1x1/rowwise/Gemm）、W8 decode、BatchNorm、binary（equal/scalar/channel）
+  在输出写回前直接应用 min/max clamp；binary clamped 路径使用 128B 对齐 load/store。
+- 设备验证（精度与 D golden 完全一致，argmax 一致）：
+  - MobileNetV2 41.88→**38.49 ms**（35 Clip 全部融合）；SqueezeNet 22.48→**20.49 ms**（26 Relu 全融合）；
+  - SSD 90.44→**84.56 ms**（22 Conv+Clip + 13 Add+Clip 融合，剩余 13 Add-Clip 因多消费者未融合）；
+  - ResNet50 126.56→**128.63 ms**（93 节点，50 Relu 中 48 融合进 BN；性能在当前波动/BN clamp 开销内持平）；
+  - MNIST 0.42 ms。
+- 下一步：1×1 pointwise conv 权重复用/预取（VTCM 常驻缓存或 DMA 双缓冲）与剩余 ResNet 大 3x3/1x1 conv；
+  之后刷新 device_v02 报告/profile JSON。

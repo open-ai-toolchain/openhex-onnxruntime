@@ -241,7 +241,11 @@ void openhex_hmx_unpack_tiles_f32_sub(float *out, const __fp16 *tiles,
                                       uint32_t M_valid, uint32_t N_valid, uint32_t N_padded_row,
                                       uint32_t dst_ld, uint32_t col_offset,
                                       uint32_t tile_col_start, uint32_t tile_col_stride,
-                                      const float *row_bias, const float *col_bias) {
+                                      const float *row_bias, const float *col_bias,
+                                      float clamp_lo, float clamp_hi) {
+    const bool do_clamp = clamp_lo < clamp_hi;
+    const HVX_Vector v_lo = hvx_vec_splat_f32(clamp_lo);
+    const HVX_Vector v_hi = hvx_vec_splat_f32(clamp_hi);
     if (M_valid == 0 || N_valid == 0) return;
     const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00);
 
@@ -285,6 +289,10 @@ void openhex_hmx_unpack_tiles_f32_sub(float *out, const __fp16 *tiles,
                     o1 = *(HVX_Vector *) t1;
                 }
             }
+            if (do_clamp) {
+                o0 = Q6_Vsf_vmax_VsfVsf(v_lo, Q6_Vsf_vmin_VsfVsf(v_hi, o0));
+                if (has1) o1 = Q6_Vsf_vmax_VsfVsf(v_lo, Q6_Vsf_vmin_VsfVsf(v_hi, o1));
+            }
             store_row_f32(out + (size_t) row0 * dst_ld + gcol, o0, n);
             if (has1) store_row_f32(out + (size_t) row1 * dst_ld + gcol, o1, n);
         }
@@ -295,9 +303,11 @@ void openhex_hmx_unpack_tiles_f32_sub(float *out, const __fp16 *tiles,
 void openhex_hmx_unpack_tiles_f32(float *out, const __fp16 *tiles,
                                   uint32_t M_valid, uint32_t N_valid, uint32_t N_padded,
                                   uint32_t dst_ld, uint32_t col_offset,
-                                  const float *row_bias, const float *col_bias) {
+                                  const float *row_bias, const float *col_bias,
+                                  float clamp_lo, float clamp_hi) {
     openhex_hmx_unpack_tiles_f32_sub(out, tiles, M_valid, N_valid, N_padded, dst_ld,
-                                     col_offset, 0, N_padded / 32u, row_bias, col_bias);
+                                     col_offset, 0, N_padded / 32u, row_bias, col_bias,
+                                     clamp_lo, clamp_hi);
 }
 
 // Direct im2col: NCHW fp32 input -> HMX weight-tile layout [chunk_n][K_padded].

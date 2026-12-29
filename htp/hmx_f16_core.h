@@ -25,14 +25,16 @@ void openhex_hmx_unpack_f16_out_to_f32(float *out, const __fp16 *tiles, uint32_t
 void openhex_hmx_unpack_tiles_f32(float *out, const __fp16 *tiles,
                                   uint32_t M_valid, uint32_t N_valid, uint32_t N_padded,
                                   uint32_t dst_ld, uint32_t col_offset,
-                                  const float *row_bias, const float *col_bias);
+                                  const float *row_bias, const float *col_bias,
+                                  float clamp_lo, float clamp_hi);
 // Same, but the output tiles are a column-tile subrange [tile_col_start, +n_col_row)
 // inside a larger gemm result whose row-tile stride is tile_col_stride tiles.
 void openhex_hmx_unpack_tiles_f32_sub(float *out, const __fp16 *tiles,
                                       uint32_t M_valid, uint32_t N_valid, uint32_t N_padded_row,
                                       uint32_t dst_ld, uint32_t col_offset,
                                       uint32_t tile_col_start, uint32_t tile_col_stride,
-                                      const float *row_bias, const float *col_bias);
+                                      const float *row_bias, const float *col_bias,
+                                      float clamp_lo, float clamp_hi);
 
 // Direct im2col into HMX weight-tile layout: x NCHW [Cin][H][W] -> tiles for
 // output spatial rows [spatial_start, spatial_start+chunk_n) x K_padded cols.

@@ -497,6 +497,8 @@ bool BuildPlanFromTemplate(const HtpGraphTemplate& tpl,
     plan.output_shapes.push_back(it->second.orig_shape);
   }
 
+  FuseActivationEpilogues(plan);
+
   std::unordered_set<std::string> runtime_set;
   for (const auto& ri : plan.runtime_inputs) runtime_set.insert(ri.first);
   for (auto& np : plan.nodes) {

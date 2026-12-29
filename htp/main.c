@@ -214,6 +214,10 @@ AEEResult openhex_htp_munmap(remote_handle64 handle, uint64_t dsp_va, uint64_t s
 
 static inline const float *fptr(uint64_t p) { return (const float *)(uintptr_t)p; }
 static inline float *fptr_mut(uint64_t p) { return (float *)(uintptr_t)p; }
+static inline void desc_clamp(const openhex_htp_desc_t *d, float *lo, float *hi) {
+  if (d->attrs[10] == 1) { *lo = d->fattr[2]; *hi = d->fattr[3]; }
+  else { *lo = -3.402823466e38f; *hi = 3.402823466e38f; }
+}
 
 static inline int64_t clamp_i64(int64_t v, int64_t lo, int64_t hi) {
   if (v < lo) return lo;
@@ -239,7 +243,10 @@ static int64_t prod4(const int64_t *d) { return d[0] * d[1] * d[2] * d[3]; }
 
 
 static inline void hvx_apply_scalar_f32(float *restrict dst, const float *restrict src,
-                                        float s, int kind, int64_t n) {
+                                        float s, int kind, int64_t n,
+                                        bool clamp, float clo, float chi) {
+  const HVX_Vector vlo = hvx_vec_splat_f32(clo);
+  const HVX_Vector vhi = hvx_vec_splat_f32(chi);
   const HVX_Vector vs = hvx_vec_splat_f32(s);
   HVX_Vector vinv = Q6_V_vzero();
   if (kind == 3) vinv = hvx_vec_inverse_f32(vs);
@@ -251,6 +258,7 @@ static inline void hvx_apply_scalar_f32(float *restrict dst, const float *restri
     else if (kind == 1) y = hvx_vec_sub_f32_f32(x, vs);
     else if (kind == 2) y = hvx_vec_mul_f32_f32(x, vs);
     else y = hvx_vec_mul_f32_f32(x, vinv);
+    if (clamp) y = Q6_Vsf_vmax_VsfVsf(vlo, Q6_Vsf_vmin_VsfVsf(vhi, y));
     hvx_vmemu(dst + i) = y;
   }
   if (i < n) {
@@ -261,12 +269,16 @@ static inline void hvx_apply_scalar_f32(float *restrict dst, const float *restri
     else if (kind == 1) y = hvx_vec_sub_f32_f32(x, vs);
     else if (kind == 2) y = hvx_vec_mul_f32_f32(x, vs);
     else y = hvx_vec_mul_f32_f32(x, vinv);
+    if (clamp) y = Q6_Vsf_vmax_VsfVsf(vlo, Q6_Vsf_vmin_VsfVsf(vhi, y));
     hvx_vec_store_u(dst + i, rem * 4u, y);
   }
 }
 
 static inline void hvx_scalar_apply_f32(float *restrict dst, float s,
-                                        const float *restrict src, int kind, int64_t n) {
+                                        const float *restrict src, int kind, int64_t n,
+                                        bool clamp, float clo, float chi) {
+  const HVX_Vector vlo = hvx_vec_splat_f32(clo);
+  const HVX_Vector vhi = hvx_vec_splat_f32(chi);
   const HVX_Vector vs = hvx_vec_splat_f32(s);
   int64_t i = 0;
   for (; i + 32 <= n; i += 32) {
@@ -276,6 +288,7 @@ static inline void hvx_scalar_apply_f32(float *restrict dst, float s,
     else if (kind == 1) y = hvx_vec_sub_f32_f32(vs, x);
     else if (kind == 2) y = hvx_vec_mul_f32_f32(vs, x);
     else y = hvx_vec_mul_f32_f32(vs, hvx_vec_inverse_f32(x));
+    if (clamp) y = Q6_Vsf_vmax_VsfVsf(vlo, Q6_Vsf_vmin_VsfVsf(vhi, y));
     hvx_vmemu(dst + i) = y;
   }
   if (i < n) {
@@ -286,6 +299,7 @@ static inline void hvx_scalar_apply_f32(float *restrict dst, float s,
     else if (kind == 1) y = hvx_vec_sub_f32_f32(vs, x);
     else if (kind == 2) y = hvx_vec_mul_f32_f32(vs, x);
     else y = hvx_vec_mul_f32_f32(vs, hvx_vec_inverse_f32(x));
+    if (clamp) y = Q6_Vsf_vmax_VsfVsf(vlo, Q6_Vsf_vmin_VsfVsf(vhi, y));
     hvx_vec_store_u(dst + i, rem * 4u, y);
   }
 }
@@ -302,13 +316,44 @@ static void op_binary(const openhex_htp_desc_t *d, int kind) {
   int a_same = (ad[0] == od[0] && ad[1] == od[1] && ad[2] == od[2] && ad[3] == od[3]);
   int b_same = (bd[0] == od[0] && bd[1] == od[1] && bd[2] == od[2] && bd[3] == od[3]);
 
+  const bool clamp = (d->attrs[10] == 1);
+  const float clo = d->fattr[2], chi = d->fattr[3];
+  const HVX_Vector vlo = hvx_vec_splat_f32(clo);
+  const HVX_Vector vhi = hvx_vec_splat_f32(chi);
   if (a_same && b_same) {
-    // Explicit HVX vectorized elementwise (llama.cpp hvx-arith helpers).
-    const uint32_t n32 = (uint32_t) n;
-    if (kind == 0)      hvx_add_f32((uint8_t *) out, (const uint8_t *) a, (const uint8_t *) b, n32);
-    else if (kind == 1) hvx_sub_f32((uint8_t *) out, (const uint8_t *) a, (const uint8_t *) b, n32);
-    else if (kind == 2) hvx_mul_f32((uint8_t *) out, (const uint8_t *) a, (const uint8_t *) b, n32);
-    else                hvx_div_f32((uint8_t *) out, (const uint8_t *) a, (const uint8_t *) b, n32);
+    if (!clamp) {
+      // Explicit HVX vectorized elementwise (llama.cpp hvx-arith helpers).
+      const uint32_t n32 = (uint32_t) n;
+      if (kind == 0)      hvx_add_f32((uint8_t *) out, (const uint8_t *) a, (const uint8_t *) b, n32);
+      else if (kind == 1) hvx_sub_f32((uint8_t *) out, (const uint8_t *) a, (const uint8_t *) b, n32);
+      else if (kind == 2) hvx_mul_f32((uint8_t *) out, (const uint8_t *) a, (const uint8_t *) b, n32);
+      else                hvx_div_f32((uint8_t *) out, (const uint8_t *) a, (const uint8_t *) b, n32);
+      return;
+    }
+    int64_t i = 0;
+    const bool aligned = ((((uintptr_t) a | (uintptr_t) b | (uintptr_t) out) & 127u) == 0);
+    for (; i + 32 <= n; i += 32) {
+      const HVX_Vector x = aligned ? *((const HVX_Vector *) (a + i)) : hvx_vmemu(a + i);
+      const HVX_Vector y = aligned ? *((const HVX_Vector *) (b + i)) : hvx_vmemu(b + i);
+      HVX_Vector z;
+      if (kind == 0) z = hvx_vec_add_f32_f32(x, y);
+      else if (kind == 1) z = hvx_vec_sub_f32_f32(x, y);
+      else if (kind == 2) z = hvx_vec_mul_f32_f32(x, y);
+      else z = hvx_vec_mul_f32_f32(x, hvx_vec_inverse_f32(y));
+      z = Q6_Vsf_vmax_VsfVsf(vlo, Q6_Vsf_vmin_VsfVsf(vhi, z));
+      if (aligned) *((HVX_Vector *) (out + i)) = z;
+      else hvx_vmemu(out + i) = z;
+    }
+    if (i < n) {
+      const uint32_t rem = (uint32_t) (n - i);
+      const HVX_Vector x = hvx_vmemu(a + i), y = hvx_vmemu(b + i);
+      HVX_Vector z;
+      if (kind == 0) z = hvx_vec_add_f32_f32(x, y);
+      else if (kind == 1) z = hvx_vec_sub_f32_f32(x, y);
+      else if (kind == 2) z = hvx_vec_mul_f32_f32(x, y);
+      else z = hvx_vec_mul_f32_f32(x, hvx_vec_inverse_f32(y));
+      hvx_vec_store_u(out + i, rem * 4u, Q6_Vsf_vmax_VsfVsf(vlo, Q6_Vsf_vmin_VsfVsf(vhi, z)));
+    }
     return;
   }
 
@@ -316,11 +361,11 @@ static void op_binary(const openhex_htp_desc_t *d, int kind) {
   const int b_scalar = (bd[0] == 1 && bd[1] == 1 && bd[2] == 1 && bd[3] == 1);
   const int a_scalar = (ad[0] == 1 && ad[1] == 1 && ad[2] == 1 && ad[3] == 1);
   if (a_same && b_scalar) {
-    hvx_apply_scalar_f32(out, a, b[0], kind, n);
+    hvx_apply_scalar_f32(out, a, b[0], kind, n, clamp, clo, chi);
     return;
   }
   if (b_same && a_scalar) {
-    hvx_scalar_apply_f32(out, a[0], b, kind, n);
+    hvx_scalar_apply_f32(out, a[0], b, kind, n, clamp, clo, chi);
     return;
   }
   int b_chan = (bd[0] == 1 && bd[1] == od[1] && bd[2] == 1 && bd[3] == 1);
@@ -328,14 +373,14 @@ static void op_binary(const openhex_htp_desc_t *d, int kind) {
   if (a_same && b_chan) {
     int64_t S = od[2] * od[3];
     for (int64_t nc = 0; nc < od[0] * od[1]; ++nc) {
-      hvx_apply_scalar_f32(out + nc * S, a + nc * S, b[nc % od[1]], kind, S);
+      hvx_apply_scalar_f32(out + nc * S, a + nc * S, b[nc % od[1]], kind, S, clamp, clo, chi);
     }
     return;
   }
   if (b_same && a_chan) {
     int64_t S = od[2] * od[3];
     for (int64_t nc = 0; nc < od[0] * od[1]; ++nc) {
-      hvx_scalar_apply_f32(out + nc * S, a[nc % od[1]], b + nc * S, kind, S);
+      hvx_scalar_apply_f32(out + nc * S, a[nc % od[1]], b + nc * S, kind, S, clamp, clo, chi);
     }
     return;
   }
@@ -353,7 +398,9 @@ static void op_binary(const openhex_htp_desc_t *d, int kind) {
                  (ad[2] == 1 ? 0 : c2) * as[2] + (ad[3] == 1 ? 0 : c3) * as[3];
     int64_t bi = (bd[0] == 1 ? 0 : c0) * bs[0] + (bd[1] == 1 ? 0 : c1) * bs[1] +
                  (bd[2] == 1 ? 0 : c2) * bs[2] + (bd[3] == 1 ? 0 : c3) * bs[3];
-    out[i] = bin_apply(kind, a[ai], b[bi]);
+    float rv = bin_apply(kind, a[ai], b[bi]);
+    if (clamp) { if (rv < clo) rv = clo; if (rv > chi) rv = chi; }
+    out[i] = rv;
   }
 }
 
@@ -803,6 +850,10 @@ static void op_batchnorm(const openhex_htp_desc_t *d) {
   const float *var = fptr(d->ptr[4]);
   float *out = fptr_mut(d->ptr[5]);
   float eps = d->fattr[0];
+  const bool do_clamp = d->attrs[10] == 1;
+  const float clo = d->fattr[2], chi = d->fattr[3];
+  const HVX_Vector vlo = hvx_vec_splat_f32(clo);
+  const HVX_Vector vhi = hvx_vec_splat_f32(chi);
   for (int64_t n = 0; n < N; ++n) {
     for (int64_t c = 0; c < C; ++c) {
       float scale = gamma[c] / sqrtf(var[c] + eps);
@@ -815,12 +866,16 @@ static void op_batchnorm(const openhex_htp_desc_t *d) {
       int64_t i = 0;
       for (; i + 32 <= hw; i += 32) {
         HVX_Vector v = hvx_vec_mul_f32_f32(hvx_vmemu(xp + i), vs);
-        hvx_vmemu(op + i) = hvx_vec_add_f32_f32(v, vb);
+        v = hvx_vec_add_f32_f32(v, vb);
+        if (do_clamp) v = Q6_Vsf_vmax_VsfVsf(vlo, Q6_Vsf_vmin_VsfVsf(vhi, v));
+        hvx_vmemu(op + i) = v;
       }
       if (i < hw) {
         const uint32_t rem = (uint32_t) (hw - i);
         HVX_Vector v = hvx_vec_mul_f32_f32(hvx_vmemu(xp + i), vs);
-        hvx_vec_store_u(op + i, rem * 4u, hvx_vec_add_f32_f32(v, vb));
+        v = hvx_vec_add_f32_f32(v, vb);
+        if (do_clamp) v = Q6_Vsf_vmax_VsfVsf(vlo, Q6_Vsf_vmin_VsfVsf(vhi, v));
+        hvx_vec_store_u(op + i, rem * 4u, v);
       }
     }
   }
@@ -921,6 +976,8 @@ static int op_conv2d_hmx_rowwise(const openhex_htp_desc_t *d) {
   for (size_t i = 0; i < (size_t) rows * row_stride; i += 32) *((HVX_Vector *) (v_rows + i)) = zero;
   asm volatile("syncht" ::: "memory");
 
+  float clo, chi;
+  desc_clamp(d, &clo, &chi);
   compute_res_hmx_mutex_t m;
   int use_lock2 = 0;
   if (openhex_hmx_lock(&m, &use_lock2) != 0) return AEE_EFAILED;
@@ -979,7 +1036,7 @@ static int op_conv2d_hmx_rowwise(const openhex_htp_desc_t *d) {
       const uint32_t oh = oh0 + rr;
       openhex_hmx_unpack_tiles_f32_sub(out, (const __fp16 *) v_out, M, (uint32_t) OW,
                                        n_col_row * 32u, S, oh * (uint32_t) OW,
-                                       rr * n_col_row, R * n_col_row, bias, NULL);
+                                       rr * n_col_row, R * n_col_row, bias, NULL, clo, chi);
     }
   }
   openhex_hmx_unlock(&m, use_lock2);
@@ -1031,6 +1088,8 @@ static int op_conv2d_hmx_f16(const openhex_htp_desc_t *d) {
   const float *bias = d->ptr[2] ? fptr(d->ptr[2]) : NULL;
   const float *x = fptr(d->ptr[0]);
   float *out = fptr_mut(d->ptr[3]);
+  float clo, chi;
+  desc_clamp(d, &clo, &chi);
 
   compute_res_hmx_mutex_t m;
   int use_lock2 = 0;
@@ -1050,7 +1109,7 @@ static int op_conv2d_hmx_f16(const openhex_htp_desc_t *d) {
     uint32_t n_valid = (S > ct0 * 32u) ? (S - ct0 * 32u) : 0;
     if (n_valid > chunk_n) n_valid = chunk_n;
     openhex_hmx_unpack_tiles_f32(out, (const __fp16 *) v_out, M, n_valid, chunk_n, S,
-                                 ct0 * 32u, bias, NULL);
+                                 ct0 * 32u, bias, NULL, clo, chi);
   }
   openhex_hmx_unlock(&m, use_lock2);
   return AEE_SUCCESS;
@@ -1087,6 +1146,8 @@ static int op_gemm_hmx_f16(const openhex_htp_desc_t *d) {
   const float *A = fptr(d->ptr[0]);
   const float *C = d->ptr[2] ? fptr(d->ptr[2]) : NULL;
   float *out = fptr_mut(d->ptr[3]);
+  float clo, chi;
+  desc_clamp(d, &clo, &chi);
 
   compute_res_hmx_mutex_t m;
   int use_lock2 = 0;
@@ -1102,7 +1163,8 @@ static int op_gemm_hmx_f16(const openhex_htp_desc_t *d) {
     openhex_hmx_pack_f32_act_to_fp16_tiles((__fp16 *) v_A, A + (size_t) row_start * K, rows, K);
     openhex_hmx_gemm_fp16((__fp16 *) v_out, (const __fp16 *) v_A, (const __fp16 *) v_W,
                           (const __fp16 *) v_sc, chunk, n_ct, n_kt);
-    openhex_hmx_unpack_tiles_f32(out, (const __fp16 *) v_out, rows, N, N32, N, 0, NULL, C);
+    openhex_hmx_unpack_tiles_f32(out, (const __fp16 *) v_out, rows, N, N32, N, 0, NULL, C,
+                                 clo, chi);
   }
   openhex_hmx_unlock(&m, use_lock2);
   return AEE_SUCCESS;
@@ -1146,7 +1208,8 @@ static int op_w8a8_gemm_f32(const openhex_htp_desc_t *d) {
   openhex_w8a8_gemm_core(v_out, v_act, v_asc, v_wt, v_wtsc, v_wtb, M, N, K);
   openhex_hmx_unlock(&m, use_lock2);
   openhex_w8a8_decode_out(fptr_mut(d->ptr[3]), N, 0, v_out, n_ct, v_asc, v_wtsc,
-                          M, N, K, NULL, d->ptr[2] ? fptr(d->ptr[2]) : NULL);
+                          M, N, K, NULL, d->ptr[2] ? fptr(d->ptr[2]) : NULL,
+                          -3.402823466e38f, 3.402823466e38f);
   return AEE_SUCCESS;
 }
 
@@ -1257,6 +1320,8 @@ static int op_conv2d_w8a8(const openhex_htp_desc_t *d, int w4) {
   const float *x = fptr(d->ptr[0]);
   float *out = fptr_mut(d->ptr[3]);
   const HVX_Vector zero = Q6_V_vzero();
+  float clo, chi;
+  desc_clamp(d, &clo, &chi);
 
   // Tap table for generic conv (same layout as row-wise FP16 path).
   if (!is_1x1) {
@@ -1302,7 +1367,7 @@ static int op_conv2d_w8a8(const openhex_htp_desc_t *d, int w4) {
       openhex_w8a8_quantize_im2col_k64(v_bt, v_bsc, v_bb, v_im2col, K);
       openhex_w8a8_gemm_core(v_out, v_act, v_asc, v_bt, v_bsc, v_bb, M, 64u, K);
       openhex_w8a8_decode_out(out, S, m0, v_out, 2u, v_asc, v_bsc,
-                              M, valid_cols, K, bias, NULL);
+                              M, valid_cols, K, bias, NULL, clo, chi);
     }
   } else {
     for (uint32_t oh = 0; oh < (uint32_t) OH; ++oh) {
@@ -1335,7 +1400,7 @@ static int op_conv2d_w8a8(const openhex_htp_desc_t *d, int w4) {
         openhex_w8a8_quantize_im2col_k32(v_bt, v_bsc, v_bb, v_im2col, K);
         openhex_w8a8_gemm_core(v_out, v_act, v_asc, v_bt, v_bsc, v_bb, M, 32u, K);
         openhex_w8a8_decode_out(out, S, oh * (uint32_t) OW + ow0, v_out, 1u, v_asc, v_bsc,
-                                M, valid_cols, K, bias, NULL);
+                                M, valid_cols, K, bias, NULL, clo, chi);
       }
     }
   }

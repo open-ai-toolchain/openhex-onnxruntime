@@ -59,6 +59,8 @@ struct HtpExecState {
   bool ok = false;
   size_t arena_size = 0;
   std::unordered_map<std::string, size_t> offsets;  // name -> byte offset in arena (after desc page)
+  size_t chain_offset = 0;  // arena offset reserved for batched EXEC_CHAIN descriptors
+  size_t chain_capacity = 0;
 
   bool Init(HtpSession& session, const HtpGraphPlan& plan);
 };

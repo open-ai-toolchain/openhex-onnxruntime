@@ -199,3 +199,18 @@ DSP 内核几乎都依赖：
 - 精度根因：W8 是激活/权重双边 8-bit 量化（每层 cos≈0.99999，MobileNet 深层累积 + 残差放大到 0.9967）；
   W4 目前仍是每 2048K 单一 scale，未实现 Q4_0 每 32K block scale + 运行时 rescale。下一步：混合精度
   （敏感层/首尾层保留 FP16）+ 校准，W4 改 block-scale packed + rescale；另见 `docs/hexagon_mlir_spike.md`。
+
+## M4（2026-12-29）：延时优化（链式 RPC + HVX MaxPool / 广播 / BN / Sigmoid）
+- DSP 新增 `OPENHEX_HTP_OP_EXEC_CHAIN=200`：host 把一个 partition 的 node descriptors 顺序写入 arena 保留区，
+  一次 FastRPC 调用完成整图执行；`OPENHEX_HTP_PROFILE=1` 保留逐节点路径用于 profile。
+- HVX FP32 MaxPool（VTCM `-FLT_MAX` padded plane，32 列向量 max，stride1/2，kernel<=5x5）。
+- `op_binary` scalar broadcast / channel broadcast HVX 向量化；Sigmoid 用 `hvx_vec_sigmoid_f32`；
+  BatchNormalization 按通道 HVX 向量化。
+- 真机默认路径（FP16 HMX + 链式执行）warmup2/runs10，全部与 D golden 数值一致（max_abs/cos 与 M2 相同）：
+  | 模型 | v0.1 C | v0.2 M2 | **v0.2 M4** | 相对 v0.1 |
+  |---|---|---|---|---|
+  | mnist | 10.081 ms | 1.630 | **0.396 ms** | 25.4x |
+  | mobilenetv2 | 923.897 ms | 106.958 | **56.075 ms** | 16.5x |
+  | squeezenet | 1680.408 ms | 128.208 | **29.153 ms** | 57.6x |
+  | resnet50_v2 | 30172.028 ms | 311.666 | **176.239 ms** | 171.2x |
+  | ssd_mobilenetv1 | 2951.490 ms | 308.087 | **114.876 ms** | 25.7x |

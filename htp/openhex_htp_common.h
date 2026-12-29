@@ -42,6 +42,7 @@ enum openhex_htp_op {
   OPENHEX_HTP_OP_W8A8_CONV = 107,         // mixed-precision conv: W8A8 HMX int compute
   OPENHEX_HTP_OP_W4A8_PACK_CONV_W = 108,  // prepack fp32 conv weights -> packed int4 tiles + scales
   OPENHEX_HTP_OP_W4A8_CONV = 109,         // mixed-precision conv: W4A8 (INT4 weights, HMX int8 compute)
+  OPENHEX_HTP_OP_EXEC_CHAIN = 200,        // execute array of descriptors in one FastRPC call
 };
 
 // Per-pointer cache-maintenance hints for the HTP execute RPC.

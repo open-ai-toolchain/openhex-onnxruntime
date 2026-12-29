@@ -38,6 +38,10 @@ bool HtpExecState::Init(HtpSession& session, const HtpGraphPlan& plan) {
     rel[kv.first] = end;
     end += t.raw_bytes ? t.raw_bytes : t.numel * sizeof(float);
   }
+  end = AlignUp(end, kTensorAlign);
+  const size_t rel_chain = end;
+  const size_t chain_bytes = plan.nodes.size() * sizeof(openhex_htp_desc_t);
+  end += chain_bytes;
   end = AlignUp(end + 64, kTensorAlign);
   size_t block_base = 0;
   if (!session.Reserve(end, &block_base)) {
@@ -45,6 +49,8 @@ bool HtpExecState::Init(HtpSession& session, const HtpGraphPlan& plan) {
     return false;
   }
   for (const auto& kv : rel) offsets[kv.first] = block_base + kv.second;
+  chain_offset = block_base + rel_chain;
+  chain_capacity = chain_bytes;
   char* base = static_cast<char*>(session.arena().host);
   for (const auto& kv : plan.tensors) {
     const auto& t = kv.second;
@@ -108,6 +114,8 @@ bool ExecuteHtpPlan(const HtpGraphPlan& plan, HtpExecState& state, HtpSession& s
   }
 
   const bool profile = std::getenv("OPENHEX_HTP_PROFILE") != nullptr;
+  std::vector<openhex_htp_desc_t> chain;
+  if (!profile && !plan.nodes.empty()) chain.reserve(plan.nodes.size());
   for (const auto& node : plan.nodes) {
     openhex_htp_desc_t desc = node.desc;
     for (size_t i = 0; i < 8; ++i) {
@@ -125,16 +133,36 @@ bool ExecuteHtpPlan(const HtpGraphPlan& plan, HtpExecState& state, HtpSession& s
       }
       desc.ptr[i] = session.dsp_base() + oit->second;
     }
-    const auto t0 = std::chrono::steady_clock::now();
-    if (!session.Execute(&desc)) {
-      std::fprintf(stderr, "[openhex][htp] node %s (%s) failed\n", node.name.c_str(), node.op_type.c_str());
-      return false;
-    }
     if (profile) {
+      const auto t0 = std::chrono::steady_clock::now();
+      if (!session.Execute(&desc)) {
+        std::fprintf(stderr, "[openhex][htp] node %s (%s) failed\n", node.name.c_str(), node.op_type.c_str());
+        return false;
+      }
       const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                           std::chrono::steady_clock::now() - t0).count();
       std::fprintf(stderr, "[openhex][prof] %-44s %-18s %lld us\n",
                    node.name.c_str(), node.op_type.c_str(), (long long) us);
+    } else {
+      chain.push_back(desc);
+    }
+  }
+  if (!profile && !chain.empty()) {
+    const size_t chain_bytes = chain.size() * sizeof(openhex_htp_desc_t);
+    if (chain_bytes > state.chain_capacity) {
+      std::fprintf(stderr, "[openhex][htp] chain capacity %zu < %zu\n", state.chain_capacity, chain_bytes);
+      return false;
+    }
+    std::memcpy(base + state.chain_offset, chain.data(), chain_bytes);
+    openhex_htp_desc_t meta;
+    std::memset(&meta, 0, sizeof(meta));
+    meta.op = OPENHEX_HTP_OP_EXEC_CHAIN;
+    meta.ndim = OPENHEX_HTP_MAX_DIMS;
+    meta.attrs[0] = static_cast<int64_t>(chain.size());
+    meta.ptr[0] = session.dsp_base() + state.chain_offset;
+    if (!session.Execute(&meta)) {
+      std::fprintf(stderr, "[openhex][htp] exec chain failed (%zu nodes)\n", chain.size());
+      return false;
     }
   }
 

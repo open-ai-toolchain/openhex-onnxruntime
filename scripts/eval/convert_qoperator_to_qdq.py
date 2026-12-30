@@ -118,7 +118,8 @@ def convert(src_path: str, dst_path: str) -> None:
         sc_name = fresh(prefix + "_bias_scale")
         new_graph_initializers.append(_tensor(sc_name, sc))
         zp_name = fresh(prefix + "_bias_zp")
-        new_graph_initializers.append(_tensor(zp_name, numpy.array(0, dtype=numpy.int32)))
+        # Per-axis DequantizeLinear needs a zero_point of matching shape in QAIRT.
+        new_graph_initializers.append(_tensor(zp_name, numpy.zeros(sc.shape, dtype=numpy.int32)))
         out = fresh(prefix + "_bias_dequant")
         new_nodes.append(helper.make_node("DequantizeLinear", [bias_name, sc_name, zp_name], [out], axis=axis))
         return out

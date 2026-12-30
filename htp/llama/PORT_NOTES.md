@@ -399,3 +399,29 @@ DSP 内核几乎都依赖：
 - **下一步（M13）**：识别 QDQ Conv/MatMul 模式并直接调用 fixed-scale INT8/W8A8 HMX 内核，
   激活在层间保持 uint8，避免 float Conv + 逐层 QDQ；之后再修复 QAIRT QDQ offset 问题、
   对齐/超过 QNN INT8 延迟，并接入 AIMET PTQ/QAT。
+
+
+## M12.1（2026-12-30）：确定 5 个 QNN 可跑通的官方 INT8/QDQ 模型 + INT8 baseline
+- 暂停 AIMET 集成；聚焦固定 INT8 模型文件上的 OpenHex Runtime 执行优化。
+- 选定 5 个 QDQ 模型（固定模型文件，不再改量化参数）：
+  1. MNIST QDQ（官方 `mnist-12-int8` 确定性重写，补 per-axis bias zero_point 向量以通过 QAIRT；
+     QNN/ORT 均精准匹配，测试输入 max_abs=0）；
+  2. `mobilenetv2-12-qdq`；
+  3. `squeezenet1.0-13-qdq`；
+  4. `resnet50-v1-12-qdq`；
+  5. `efficientnet-lite4-11-qdq`（替代 Loop 阻塞的 SSD QDQ）。
+- 关键修正：`qairt-net-run` 对量化 DLC 必须喂 **float32 raw input**（工具内部按 DLC input
+  encoding 做 app-space 量化并输出 float32）；之前喂 raw uint8 导致全零/错误输出，
+  误判 QNN QDQ 不可用。修正后 device HTP 全部 5 个模型正确运行：
+  - QNN A device mean（qairt-throughput-net-run, htp balanced 2s）：
+    MNIST 2.5287ms、MobileNetV2 2.8682ms、SqueezeNet 2.5856ms、ResNet50 4.0319ms、
+    EfficientNet 3.6257ms（min/max 见 `docs/int8_baseline.md`）。
+  - 50 图真实 ImageNet 子集 top1：QNN 78/64/84/92% vs ORT QDQ 80/64/86/94%，
+    top1 一致率 94/96/94/98%，平均 cosine 0.9765/0.9954/0.9770/0.9991；MNIST 官方测试输入精确一致。
+- OpenHex C 当前 QDQ 功能路径 p50 0.415 / 82.941 / 22.408 / 182.954 / 746.728ms，
+  除 MNIST 外与 QNN A 差 8.7x–206x；M13 将实现 fixed-scale QDQ 感知 planner + HMX INT8
+  Conv/MatMul（权重直接从模型 int8 prepack，激活层间保持 uint8，bias+requant 融合），
+  目标对齐/超过 QNN A（MobileNetV2<2.87ms、SqueezeNet<2.59ms、ResNet50<4.03ms、
+  EfficientNet<3.63ms）。
+- 脚本：`scripts/eval/convert_qnn_qdq_models.sh`（生成 `artifacts/qnn_models_qdq/*.dlc`）；
+  文档：`docs/int8_baseline.md`。

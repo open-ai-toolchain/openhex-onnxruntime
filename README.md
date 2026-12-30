@@ -57,7 +57,21 @@ Device p50 (warmup 2 / runs 10) and real-image validation on a 50-image ImageNet
 | resnet50-v1-12-qdq | 182.954 | 0.9973 | 86% (43/50) | 86% (43/50) | 96% |
 | efficientnet-lite4-11-qdq (SSD replacement) | 746.728 | 0.99975 | 94% (47/50) | 94% (47/50) | 100% |
 
-The QDQ path is currently slower than the default FP16 C path and far from QNN parity; optimizing it with fixed-scale INT8 HMX Conv/MatMul and a quantized-activation pipeline is the next milestone. QNN A/B INT8 comparisons are pending because QAIRT's QDQ conversion currently emits signed-offset warnings and invalid outputs.
+The QDQ path is currently slower than the default FP16 C path and far from QNN parity; optimizing it with fixed-scale INT8 HMX Conv/MatMul and a quantized-activation pipeline is the next milestone.
+
+### INT8/QDQ QNN baseline (M12.1)
+
+AIMET quantization integration is postponed; the benchmark is now the fixed official INT8/QDQ model files + QNN. The selected 5 models are **MNIST** (deterministic QDQ rewrite of official `mnist-12-int8`), **MobileNetV2-12-qdq**, **SqueezeNet1.0-13-qdq**, **ResNet50-v1-12-qdq**, and **EfficientNet-Lite4-11-qdq** (replacement for SSD QDQ, which QAIRT rejects due to ONNX `Loop`). All 5 convert and run on QNN HTP:
+
+| Model | QNN A device mean (ms) | QNN HTP top1 (50-image sample) | ORT QDQ top1 | OpenHex C QDQ p50 (ms, current functional path) |
+|---|---:|---:|---:|---:|
+| mnist_qdq | 2.529 | exact (test input) | exact | 0.415 |
+| mobilenetv2_qdq | 2.868 | 78% | 80% | 82.941 |
+| squeezenet_qdq | 2.586 | 64% | 64% | 22.408 |
+| resnet50_qdq | 4.032 | 84% | 86% | 182.954 |
+| efficientnet_qdq | 3.626 | 92% | 94% | 746.728 |
+
+`qairt-net-run` requires float32 raw inputs for quantized DLCs (it performs app-space quantization internally); feeding raw uint8 bytes gave wrong outputs. Details, conversion/validation commands, and the M13 fixed-scale INT8 OpenHex optimization plan: [`docs/int8_baseline.md`](docs/int8_baseline.md).
 
 ## v0.2 Device Results (details)
 

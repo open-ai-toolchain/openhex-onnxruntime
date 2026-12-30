@@ -126,16 +126,22 @@ FP32 77.70%), MNIST-12-int8 top-1 error 1.1%.
 
 ## QNN column status for QDQ models
 
-- QAIRT converter accepts `mobilenetv2-12-qdq`, `squeezenet1.0-13-qdq`,
-  `resnet50-v1-12-qdq`, `efficientnet-lite4-11-qdq`, and `shufflenet-v2-12-qdq` (the latter
-  two tested as SSD-QDQ replacements). Official `ssd_mobilenet_v1_13-qdq.onnx` is rejected
-  with `No translation registered for op type onnx_loop.`.
-- All accepted QDQ conversions emit warnings such as
-  `Tensor ... may have wrong signed offset 128/2147483648 of a signed symmetric schema`
-  and the resulting MobileNetV2 DLC produced garbage output (`max_abs 7.68e31, cos 0`).
-  Therefore QNN A/B INT8 numbers are **not yet usable**; this is a QAIRT QDQ conversion
-  issue being investigated separately. OpenHex C's QDQ results here are independent of
-  QNN.
+- QAIRT converter accepts all 5 selected QDQ models: MNIST derived QDQ,
+  `mobilenetv2-12-qdq`, `squeezenet1.0-13-qdq`, `resnet50-v1-12-qdq`, and
+  `efficientnet-lite4-11-qdq` (also `shufflenet-v2-12-qdq`). Official
+  `ssd_mobilenet_v1_13-qdq.onnx` is rejected with
+  `No translation registered for op type onnx_loop.`.
+- Conversion logs still contain `wrong signed offset 128/2147483648` warnings and a few
+  ops fall back to float, but the DLCs **do run on device HTP** and were validated on
+  the 50-image ImageNet sample: QNN top1 78/64/84/92% vs ORT QDQ 80/64/86/94%
+  (MobileNetV2/SqueezeNet/ResNet50/EfficientNet), MNIST exact on the official test input.
+- Critical runtime detail: `qairt-net-run` must be fed **float32 raw input** for these
+  quantized DLCs (it quantizes app-space inputs using the DLC encoding and writes float32
+  outputs); feeding raw uint8 input bytes previously produced wrong/garbage outputs and
+  caused the earlier "QNN QDQ unusable" conclusion. The earlier conclusion is corrected.
+- QNN A device mean baseline on SM8550 HTP v73: MNIST 2.529 ms, MobileNetV2 2.868 ms,
+  SqueezeNet 2.586 ms, ResNet50 4.032 ms, EfficientNet-Lite4 3.626 ms. Full details,
+  commands, and the M13 optimization plan are in [`docs/int8_baseline.md`](int8_baseline.md).
 
 ## Limitations and next milestones
 

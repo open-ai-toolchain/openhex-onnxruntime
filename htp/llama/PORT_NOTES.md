@@ -293,3 +293,15 @@ DSP 内核几乎都依赖：
   mnist **0.368ms**、mobilenetv2 **30.96ms**、squeezenet **12.6–14.8ms**（avgpool 后 ~12.6ms）、
   resnet50_v2 **80.08ms**、ssd_mobilenetv1 **71.31ms**；所有精度与 D golden 一致（SqueezeNet avgpool
   求和顺序变化使 max_abs 1.0327e-2→1.0320e-2，cos 0.99999994 不变）。
+
+## M9（2026-12-29）：depthwise / MaxPool 3x3 stride2 单次 vdeal 特化
+- 发现 `Q6_W_vdeal_VVR(v1, v0, -4)` 的 pair 同时给出偶数序列 E=lo 与奇数序列 O=hi，
+  一次 2×对齐 load + 1×vdeal 即可得到 stride2 所需全部采样；深度卷积 stride2 左抽头用
+  `Q6_V_valign_VVR(O, prevO, 124)` 从上一 chunk 的奇数序列滑动得到，免去 3×dw_load（6 次 load + 3 vdeal）。
+- `op_pool2d_max_hvx` 新增 3x3 stride2 pad0/pad1 特化：
+  - pad0（SqueezeNet MaxPool）：E/O + `valign(row+64, E, 4)` 得到右邻 E[j+1]；
+  - pad1（ResNet MaxPool）：同 depthwise 用 O/prevO 滑动得到左邻；
+  - 仍保留 BN/clamp epilogue 与普通/标量 fallback。
+- 真机（默认 FP16 + chain，warmup2/runs10，精度与 D golden 完全一致）：
+  mnist 0.397ms、mobilenetv2 **28.676ms**、squeezenet **11.225ms**、
+  resnet50_v2 **80.463ms**、ssd_mobilenetv1 **70.577ms**（SSD p50 热态仍有 ~70–90ms 波动）。

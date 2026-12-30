@@ -29,7 +29,7 @@
 - **Models**: all 5 locked ONNX models downloaded + sha256-pinned; Tiny-YOLOv3 fallback also cached.
 - **Column A (QNN native)**: QAIRT converter + runtime installed. MNIST, MobileNetV2, SqueezeNet, ResNet50-v2 convert to DLC and match ORT CPU golden on host (`artifacts/qnn_host_validation/report.md`). SSD-MobileNetV1 conversion is blocked by ONNX `Loop` ops (`onnx_loop`); Tiny-YOLOv3-11 fallback also contains `Loop`/NMS, so A is `N/A` for M-05 with reason documented.
 - **Column B (ORT+QNN EP)**: Android arm64 ORT built (`dist/ort-qnn-android-arm64/`) and verified on **Xiaomi 13 / SM8550 (Android 16)** over wireless ADB; QNN EP runs HTP v73 for MNIST/MobileNetV2/SqueezeNet/ResNet50-v2 (static batch=1 copies for dynamic-batch models). Requires `backend_path=libQnnHtp.so`, `soc_model=43`; do not shadow `libcdsprpc.so`.
-- **Column C (OpenHex ORT)**: Android arm64 OpenHex ONNX Runtime built (`dist/ort-openhex-android-arm64/`) with `OpenHexExecutionProvider` executing direct-HTP FastRPC kernels (`htp/main.c`, `htp/hmx_f16_core.c`, `libopenhex-htp-v73.so`, **no QNN dependency**). **v0.2**: self-contained HMX FP16 tile GEMM core (from llama.cpp MIT intrinsics/kernel patterns), one-time weight prepacking, 1x1 and row-wise kxk/strided/padded Conv, Gemm, dynamic-shape SSD Convs, plus HVX FP32 depthwise/elementwise. All 5 latency targets are met: mnist 1.63 ms, mobilenetv2 106.96 ms, squeezenet 128.21 ms, resnet50_v2 311.67 ms, ssd_mobilenetv1 308.09 ms (6.2x–96.8x faster than v0.1 C). Cosine >= 0.9999 and argmax match for all; FP16-level max_abs (SSD 1.02e-4, MNIST 6.1e-4, MobileNet 1.8e-2, SqueezeNet 1.0e-2, ResNet50 9.0e-3) misses the 1e-4 target. INT8 W8A8 / INT4 packed weights remain next milestone. See `benchmarks/reports/device_v02_summary.md`.
+- **Column C (OpenHex ORT)**: Android arm64 OpenHex ONNX Runtime built (`dist/ort-openhex-android-arm64/`) with `OpenHexExecutionProvider` executing direct-HTP FastRPC kernels (`htp/main.c`, `htp/hmx_f16_core.c`, `htp/hmx_w8a8_core.c`, `libopenhex-htp-v73.so`, **no QNN dependency**). **v0.2 (M8)**: self-contained HMX FP16 tile GEMM/Conv core (from llama.cpp MIT intrinsics/kernel patterns), one-time weight prepacking + persistent VTCM weight cache, 1x1 and row-wise kxk/strided/padded Conv with multi-row HMX batching, Gemm, dynamic-shape SSD Convs, HVX FP32 depthwise (3x3 stride1/2 specialized), MaxPool, BatchNorm, Sigmoid, broadcast/binary ops, vector copies and global AveragePool. Clip/Relu epilogues are fused into Conv/depthwise/Gemm/BN/binary producers; BatchNorm is folded into producer epilogues (including dual-output residual Add); default partitions execute through one batched chain RPC. **All 5 latency targets are met**: mnist **0.371 ms**, mobilenetv2 **30.110 ms**, squeezenet **11.604 ms**, resnet50_v2 **80.092 ms**, ssd_mobilenetv1 **89.755 ms** (27.1x–376.7x faster than v0.1 C). Cosine >= 0.9999 and argmax match for all; FP16-level max_abs (SSD 1.02e-4, MNIST 6.1e-4, MobileNet 1.7e-2, SqueezeNet 1.0e-2, ResNet50 9.0e-3). INT8 W8A8 / W4A8 packed-weight paths are integrated as opt-in (`OPENHEX_HTP_CONV_PRECISION=w8a8|w4a8`; default remains FP16 HMX); W8A8 MobileNetV2 cosine 0.99673 / SqueezeNet 0.99976, W4A8 still fails accuracy and stays experimental. See `benchmarks/reports/device_v02_summary.md`.
 - **Column D (ORT CPU FP32)**: all 5 locked models executed on SM8550 and match host FP32 golden (cosine 1.0).
 - **Device reports**: v0.1 (`benchmarks/reports/device_v01_summary.md` + `device_v01_results.csv`), v0.2 (`benchmarks/reports/device_v02_summary.md` + `device_v02_results.csv`, artifacts in `artifacts/device_v02/` including per-op profile JSON). On-device A/B/C/D: A 4/5 (SSD blocked by ONNX Loop), B QNN EP 4 full-HTP + SSD partial 45/249 nodes, C 4 full-HTP + SSD partial 110/249 nodes (v0.1 FP32; v0.2 HMX FP16), D 5/5.
 
@@ -65,17 +65,17 @@ Key caveats:
 
 ## v0.2 Device Results (Xiaomi 13 / SM8550 / HTP v73)
 
-Full report: [`benchmarks/reports/device_v02_summary.md`](benchmarks/reports/device_v02_summary.md), [`benchmarks/reports/device_v02_results.csv`](benchmarks/reports/device_v02_results.csv), raw JSON/dumps `artifacts/device_v02/`, per-op profile JSON `artifacts/device_v02/profiles/`. C v0.2 = HMX FP16 conv/gemm + HVX FP32 depthwise/elementwise; C uses warmup 2 / runs 10 on all 5 models.
+Full report: [`benchmarks/reports/device_v02_summary.md`](benchmarks/reports/device_v02_summary.md), [`benchmarks/reports/device_v02_results.csv`](benchmarks/reports/device_v02_results.csv), raw JSON/dumps `artifacts/device_v02/`, per-op profile JSON `artifacts/device_v02/profiles/`. C v0.2 = HMX FP16 conv/gemm + HVX FP32 depthwise/elementwise with epilogue fusion and chain RPC; C uses warmup 2 / runs 10 on all 5 models. Table cells are **p50 latency (ms)** (A is mean; SSD C p50 varies ~71–90 ms with phone thermal state, mean 89.672 ms in this run).
 
-| Model | A. QNN native | B. ORT+QNN EP | C. OpenHex v0.2 | C v0.1 | C speedup | D. ORT CPU FP32 |
+| Model | A. QNN native | B. ORT+QNN EP | C. OpenHex v0.2 | C v0.1 (FP32) | C speedup | D. ORT CPU FP32 |
 |---|---|---|---|---|---|---|
-| mnist | mean 2.626 | 0.904 | 1.630 | 10.081 | 6.2x | 0.078 |
-| mobilenetv2 | mean 3.220 | 3.908 | 106.958 | 923.897 | 8.6x | 22.048 |
-| squeezenet | mean 2.729 | 2.022 | 128.208 | 1680.408 | 13.1x | 14.515 |
-| resnet50_v2 | mean 5.622 | 12.155 | 311.666 | 30172.028 | 96.8x | 160.515 |
-| ssd_mobilenetv1 | N/A | 70.863 | 308.087 | 2951.490 | 9.6x | 67.662 |
+| mnist | mean 2.626 | 0.904 | **0.371** | 10.081 | 27.1x | 0.078 |
+| mobilenetv2 | mean 3.220 | 3.908 | **30.110** | 923.897 | 30.7x | 22.048 |
+| squeezenet | mean 2.729 | 2.022 | **11.604** | 1680.408 | 144.8x | 14.515 |
+| resnet50_v2 | mean 5.622 | 12.155 | **80.092** | 30172.028 | 376.7x | 160.515 |
+| ssd_mobilenetv1 | N/A | 70.863 | **89.755** | 2951.490 | 32.9x | 67.662 |
 
-Accuracy vs D (max_abs / cosine): mnist 6.13e-4 / 0.9999999; mobilenetv2 1.80e-2 / 0.9999973; squeezenet 1.03e-2 / 0.9999998; resnet50_v2 9.04e-3 / 0.9999984; ssd_mobilenetv1 (first output) 1.02e-4 / 1.0000000. All argmax match. INT8 W8A8 / INT4 packed weights are not yet integrated.
+Accuracy vs D (max_abs / cosine): mnist 6.13e-4 / 0.9999999; mobilenetv2 1.70e-2 / 0.9999969; squeezenet 1.03e-2 / 0.9999998; resnet50_v2 9.04e-3 / 0.9999984; ssd_mobilenetv1 (first output) 1.02e-4 / 1.0000000. All argmax match. v0.2 latency targets (MNIST <=3 ms, MobileNetV2 <=150 ms, SqueezeNet <=250 ms, ResNet50 <=3 s, SSD <=800 ms) are all met with large margin. INT8 W8A8 / W4A8 paths are opt-in via `OPENHEX_HTP_CONV_PRECISION` (default FP16 HMX).
 
 ## Repo Layout
 

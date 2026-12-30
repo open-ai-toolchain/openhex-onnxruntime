@@ -305,3 +305,27 @@ DSP 内核几乎都依赖：
 - 真机（默认 FP16 + chain，warmup2/runs10，精度与 D golden 完全一致）：
   mnist 0.397ms、mobilenetv2 **28.676ms**、squeezenet **11.225ms**、
   resnet50_v2 **80.463ms**、ssd_mobilenetv1 **70.577ms**（SSD p50 热态仍有 ~70–90ms 波动）。
+
+## M10（2026-12-30）：ILP 展开优化（BN epilogue / depthwise / MaxPool / HMX unpack / 1x1 im2col）
+- **Binary + BN epilogue 融合（attrs[9]=1/2）**：从逐通道 `hvx_vmemu` 小循环改为**整张量对齐循环 +
+  4×向量展开**（`pos+128<=S` 时一次处理 4 个 128B 向量，解码原始 Add 与 BN+clamp 输出）；
+  跨通道边界一个向量用 `valign` 混合相邻两通道的 scale/shift 向量，尾部标量收尾。
+  ResNet50-v2 Add+BN epilogue 瓶颈显著下降。
+- **Depthwise 3x3 stride1**：2 个相邻输出 chunk（64 列）展开并共享滑窗向量（4 次 load 产生 2 个 chunk 的
+  lv/cv/rv），减少 load/valign 并提升 ILP；尾部保留单 chunk 路径。
+- **MaxPool 3x3 stride2 pad0/pad1**：2 个输出 chunk 展开，pad0 共享相邻 chunk 的 E/O 输入向量，
+  pad1 共享 `vdeal` 序列；保留 BN/clamp epilogue。
+- **HMX unpack（`openhex_hmx_unpack_tiles_f32_sub`）**：4 行一组展开（一次处理同一 tile 的两个 row-pair
+  向量，4 路 qf32 转换/scale/bias/clamp/store 交错），tile 指针按 32 列递增，去掉每次乘加/除法；
+  剩余 2 行/最后 tile 尾部仍走原 2-row 路径。
+- **1x1 im2col 快速路径**：把 `full_m` 判断提到最外层；完整 32 通道的 kt 去掉边界判断，
+  `p` 循环指针步进并对 4 展开；仅最后 partial chunk / 尾 kt 走原有掩码/标量路径。
+- 真机（默认 FP16 + chain，warmup2/runs10，所有模型与 D golden max_abs/cos 完全一致）：
+  mnist **0.383ms**、mobilenetv2 **27.992ms**、squeezenet **10.553ms**、
+  resnet50_v2 **66.824ms**（80.46 → -17%）、ssd_mobilenetv1 **~67.7–68.8ms**（热态 64–76ms 波动）。
+- 尝试后回退的实验（记录避免重复踩坑）：
+  - fp16 depthwise（fp16 输入平面 + `Q6_Wqf32_vmpy_VhfVhf` qf32 pair 累加）：无链式收益且 MobileNet
+    余弦 0.999997→0.999924/max_abs 0.105，回退；
+  - `Q6_Vhf_vmpyacc_VhfVhfVhf` 在 v73 链接器无法选择 intrinsic（LLVM ERROR），不可用；
+  - `Q6_Vqf32_vmpy_Vqf32Vqf32` 链式乘加在 v73 语义不符合预期会破坏精度；
+  - 省掉权重复制实验仅省 ~4.5ms（ResNet），说明当前瓶颈主要在展开/指令级并行而非 DDR 权重拷贝。

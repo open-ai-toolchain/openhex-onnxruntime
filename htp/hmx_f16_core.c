@@ -247,24 +247,94 @@ void openhex_hmx_unpack_tiles_f32_sub(float *out, const __fp16 *tiles,
     const HVX_Vector v_hi = hvx_vec_splat_f32(clamp_hi);
     if (M_valid == 0 || N_valid == 0) return;
     const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00);
+    const HVX_Vector zero = Q6_V_vzero();
 
-    for (uint32_t r = 0; r < M_valid; r += 2) {
+    uint32_t r = 0;
+    while (r < M_valid) {
+        const uint32_t rt = r / 32;
+        const uint32_t rpair = (r % 32) / 2;
+        if (r + 4 <= M_valid && (r % 32) <= 28) {
+            const uint32_t row0 = r, row1 = r + 1, row2 = r + 2, row3 = r + 3;
+            const HVX_Vector vrb0 = row_bias ? hvx_vec_splat_f32(row_bias[row0]) : zero;
+            const HVX_Vector vrb1 = row_bias ? hvx_vec_splat_f32(row_bias[row1]) : zero;
+            const HVX_Vector vrb2 = row_bias ? hvx_vec_splat_f32(row_bias[row2]) : zero;
+            const HVX_Vector vrb3 = row_bias ? hvx_vec_splat_f32(row_bias[row3]) : zero;
+            const HVX_Vector vrs0 = row_scale ? hvx_vec_splat_f32(row_scale[row0]) : zero;
+            const HVX_Vector vrs1 = row_scale ? hvx_vec_splat_f32(row_scale[row1]) : zero;
+            const HVX_Vector vrs2 = row_scale ? hvx_vec_splat_f32(row_scale[row2]) : zero;
+            const HVX_Vector vrs3 = row_scale ? hvx_vec_splat_f32(row_scale[row3]) : zero;
+            const __fp16 *tile = tiles +
+                ((size_t) rt * tile_col_stride + tile_col_start) * HMX_TILE_ELMS;
+            const uint32_t nct = (N_valid + 31u) / 32u;
+            for (uint32_t ct = 0; ct < nct; ++ct, tile += HMX_TILE_ELMS) {
+                const uint32_t c = ct * 32u;
+                const HVX_Vector v0 = ((const HVX_Vector *) tile)[rpair];
+                const HVX_Vector v1 = ((const HVX_Vector *) tile)[rpair + 1];
+                const HVX_VectorPair vp0 = Q6_Wqf32_vmpy_VhfVhf(v0, one);
+                const HVX_VectorPair vp1 = Q6_Wqf32_vmpy_VhfVhf(v1, one);
+                HVX_Vector o0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp0));
+                HVX_Vector o1 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp0));
+                HVX_Vector o2 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp1));
+                HVX_Vector o3 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp1));
+                if (row_scale) {
+                    o0 = hvx_vec_mul_f32_f32(o0, vrs0);
+                    o1 = hvx_vec_mul_f32_f32(o1, vrs1);
+                    o2 = hvx_vec_mul_f32_f32(o2, vrs2);
+                    o3 = hvx_vec_mul_f32_f32(o3, vrs3);
+                }
+                if (row_bias) {
+                    o0 = hvx_vec_add_f32_f32(o0, vrb0);
+                    o1 = hvx_vec_add_f32_f32(o1, vrb1);
+                    o2 = hvx_vec_add_f32_f32(o2, vrb2);
+                    o3 = hvx_vec_add_f32_f32(o3, vrb3);
+                }
+                const uint32_t n = (N_valid - c < 32) ? (N_valid - c) : 32;
+                const uint32_t gcol = col_offset + c;
+                if (col_bias) {
+                    if (n == 32) {
+                        const HVX_Vector bv = hvx_vmemu(col_bias + gcol);
+                        o0 = hvx_vec_add_f32_f32(o0, bv);
+                        o1 = hvx_vec_add_f32_f32(o1, bv);
+                        o2 = hvx_vec_add_f32_f32(o2, bv);
+                        o3 = hvx_vec_add_f32_f32(o3, bv);
+                    } else {
+                        float __attribute__((aligned(128))) t0[32], t1[32], t2[32], t3[32];
+                        *(HVX_Vector *) t0 = o0; *(HVX_Vector *) t1 = o1;
+                        *(HVX_Vector *) t2 = o2; *(HVX_Vector *) t3 = o3;
+                        for (uint32_t j = 0; j < n; ++j) {
+                            const float bv = col_bias[gcol + j];
+                            t0[j] += bv; t1[j] += bv; t2[j] += bv; t3[j] += bv;
+                        }
+                        o0 = *(const HVX_Vector *) t0; o1 = *(const HVX_Vector *) t1;
+                        o2 = *(const HVX_Vector *) t2; o3 = *(const HVX_Vector *) t3;
+                    }
+                }
+                if (do_clamp) {
+                    o0 = Q6_Vsf_vmax_VsfVsf(v_lo, Q6_Vsf_vmin_VsfVsf(v_hi, o0));
+                    o1 = Q6_Vsf_vmax_VsfVsf(v_lo, Q6_Vsf_vmin_VsfVsf(v_hi, o1));
+                    o2 = Q6_Vsf_vmax_VsfVsf(v_lo, Q6_Vsf_vmin_VsfVsf(v_hi, o2));
+                    o3 = Q6_Vsf_vmax_VsfVsf(v_lo, Q6_Vsf_vmin_VsfVsf(v_hi, o3));
+                }
+                store_row_f32(out + (size_t) row0 * dst_ld + gcol, o0, n);
+                store_row_f32(out + (size_t) row1 * dst_ld + gcol, o1, n);
+                store_row_f32(out + (size_t) row2 * dst_ld + gcol, o2, n);
+                store_row_f32(out + (size_t) row3 * dst_ld + gcol, o3, n);
+            }
+            r += 4;
+            continue;
+        }
         const uint32_t row0 = r;
         const uint32_t row1 = r + 1;
         const bool has1 = row1 < M_valid;
-        const uint32_t rt = r / 32;
-        const uint32_t rpair = (r % 32) / 2;
-        const HVX_Vector vrb0 = row_bias ? hvx_vec_splat_f32(row_bias[row0]) : Q6_V_vzero();
-        const HVX_Vector vrb1 = (row_bias && has1) ? hvx_vec_splat_f32(row_bias[row1]) : Q6_V_vzero();
-        const HVX_Vector vrs0 = row_scale ? hvx_vec_splat_f32(row_scale[row0]) : Q6_V_vzero();
-        const HVX_Vector vrs1 = (row_scale && has1) ? hvx_vec_splat_f32(row_scale[row1]) : Q6_V_vzero();
-
-        for (uint32_t c = 0; c < N_padded_row; c += 32) {
-            if (c >= N_valid) break;
-            const __fp16 *tile = tiles +
-                ((size_t) rt * tile_col_stride + tile_col_start + (c / 32)) * HMX_TILE_ELMS;
-            HVX_Vector v = ((const HVX_Vector *) tile)[rpair];
-            HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(v, one);
+        const HVX_Vector vrb0 = row_bias ? hvx_vec_splat_f32(row_bias[row0]) : zero;
+        const HVX_Vector vrb1 = (row_bias && has1) ? hvx_vec_splat_f32(row_bias[row1]) : zero;
+        const HVX_Vector vrs0 = row_scale ? hvx_vec_splat_f32(row_scale[row0]) : zero;
+        const HVX_Vector vrs1 = (row_scale && has1) ? hvx_vec_splat_f32(row_scale[row1]) : zero;
+        const __fp16 *tile = tiles +
+            ((size_t) rt * tile_col_stride + tile_col_start) * HMX_TILE_ELMS;
+        for (uint32_t c = 0; c < N_valid; c += 32u, tile += HMX_TILE_ELMS) {
+            const HVX_Vector v = ((const HVX_Vector *) tile)[rpair];
+            const HVX_VectorPair vp = Q6_Wqf32_vmpy_VhfVhf(v, one);
             HVX_Vector o0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(vp));
             HVX_Vector o1 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(vp));
             if (row_scale) {
@@ -301,6 +371,7 @@ void openhex_hmx_unpack_tiles_f32_sub(float *out, const __fp16 *tiles,
             store_row_f32(out + (size_t) row0 * dst_ld + gcol, o0, n);
             if (has1) store_row_f32(out + (size_t) row1 * dst_ld + gcol, o1, n);
         }
+        r += 2;
     }
     asm volatile("syncht" ::: "memory");
 }
@@ -343,32 +414,53 @@ void openhex_hmx_im2col_to_weight_tiles(__fp16 *tiles, const float *x,
         dh == 1 && dw == 1) {
         const uint32_t HW = H * W;
         const HVX_Vector zero = Q6_V_vzero();
+        static const int32_t lane_idx[32] __attribute__((aligned(128))) = {
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
+        const HVX_Vector vlanes = *((const HVX_Vector *) lane_idx);
         for (uint32_t ct = 0; ct < n_ct; ++ct) {
             const uint32_t m0 = spatial_start + ct * 32;
             const bool full_m = (m0 + 32 <= total_spatial) && (m0 + 32 <= HW);
-            for (uint32_t kt = 0; kt < n_kt; ++kt) {
-                __fp16 *tile = tiles + ((size_t) ct * n_kt + kt) * HMX_TILE_ELMS;
-                for (uint32_t p = 0; p < 16; ++p) {
-                    const uint32_t k0 = kt * 32 + 2 * p;
-                    const uint32_t k1 = k0 + 1;
-                    __fp16 *blk = tile + p * 64;
-                    if (full_m) {
-                        HVX_Vector v0 = (k0 < Cin) ? hvx_vmemu(x + (size_t) k0 * HW + m0) : zero;
-                        HVX_Vector v1 = (k1 < Cin) ? hvx_vmemu(x + (size_t) k1 * HW + m0) : zero;
-                        *((HVX_Vector *) blk) = hvx_vec_f32_to_f16_shuff(v0, v1);
+            if (full_m) {
+                for (uint32_t kt = 0; kt < n_kt; ++kt) {
+                    __fp16 *tile = tiles + ((size_t) ct * n_kt + kt) * HMX_TILE_ELMS;
+                    const uint32_t kb = kt * 32;
+                    if (kb + 32 <= Cin) {
+                        const float *p0 = x + (size_t) kb * HW + m0;
+                        const float *p1 = p0 + HW;
+                        const size_t step = (size_t) 2 * HW;
+                        __fp16 *blk = tile;
+                        _Pragma("unroll(4)")
+                        for (uint32_t p = 0; p < 16; ++p) {
+                            const HVX_Vector v0 = hvx_vmemu(p0);
+                            const HVX_Vector v1 = hvx_vmemu(p1);
+                            *((HVX_Vector *) blk) = hvx_vec_f32_to_f16_shuff(v0, v1);
+                            blk += 64;
+                            p0 += step;
+                            p1 += step;
+                        }
                     } else {
-                        // Partial last spatial chunk: vector load for channels that
-                        // have a following channel (safe over-read, masked to zero),
-                        // scalar tile only for the final channel.
-                        const uint32_t rem = (m0 < total_spatial) ? (total_spatial - m0) : 0u;
-                        static const int32_t lane_idx[32] __attribute__((aligned(128))) = {
-                            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-                            16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
-                        const HVX_Vector vlanes = *((const HVX_Vector *) lane_idx);
-                        const HVX_VectorPred qvalid =
-                            Q6_Q_vcmp_gt_VwVw(Q6_V_vsplat_R((int32_t) rem), vlanes);
-                        const HVX_Vector vmask =
-                            Q6_V_vmux_QVV(qvalid, Q6_V_vsplat_R(-1), Q6_V_vzero());
+                        for (uint32_t p = 0; p < 16; ++p) {
+                            const uint32_t k0 = kb + 2 * p;
+                            const uint32_t k1 = k0 + 1;
+                            __fp16 *blk = tile + p * 64;
+                            const HVX_Vector v0 = (k0 < Cin) ? hvx_vmemu(x + (size_t) k0 * HW + m0) : zero;
+                            const HVX_Vector v1 = (k1 < Cin) ? hvx_vmemu(x + (size_t) k1 * HW + m0) : zero;
+                            *((HVX_Vector *) blk) = hvx_vec_f32_to_f16_shuff(v0, v1);
+                        }
+                    }
+                }
+            } else {
+                const uint32_t rem = (m0 < total_spatial) ? (total_spatial - m0) : 0u;
+                const HVX_Vector vmask = Q6_V_vmux_QVV(
+                    Q6_Q_vcmp_gt_VwVw(Q6_V_vsplat_R((int32_t) rem), vlanes),
+                    Q6_V_vsplat_R(-1), Q6_V_vzero());
+                for (uint32_t kt = 0; kt < n_kt; ++kt) {
+                    __fp16 *tile = tiles + ((size_t) ct * n_kt + kt) * HMX_TILE_ELMS;
+                    for (uint32_t p = 0; p < 16; ++p) {
+                        const uint32_t k0 = kt * 32 + 2 * p;
+                        const uint32_t k1 = k0 + 1;
+                        __fp16 *blk = tile + p * 64;
                         HVX_Vector v0 = zero, v1 = zero;
                         if (k0 < Cin) {
                             if (k0 + 1u < Cin) {

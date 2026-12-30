@@ -1,6 +1,7 @@
 #ifndef OPENHEX_HMX_W8A8_CORE_H
 #define OPENHEX_HMX_W8A8_CORE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 // Self-contained HMX W8A8 (u8 activation x s8 weight) helpers built on llama.cpp's
@@ -37,6 +38,25 @@ void openhex_w8a8_expand_w4_tiles(uint8_t *u8_tiles, const uint8_t *packed_tiles
 void openhex_w8a8_quantize_im2col_k32(uint8_t *wt_tiles, float *wt_scales,
                                       uint8_t *wt_bias, const float *im2col_k,
                                       uint32_t K);
+// Fused direct-from-input quantization (no fp32 im2col VTCM staging):
+// 1x1 conv: x is NCHW [Cin][HW], 64 spatial columns starting at m0 (valid_cols<=64).
+// Layout matches quantize_im2col_k64 (paired column tiles).
+void openhex_w8a8_quantize_1x1_k64(uint8_t *wt_tiles, float *wt_scales,
+                                   uint8_t *wt_bias, const float *x,
+                                   uint32_t Cin, uint32_t HW,
+                                   uint32_t m0, uint32_t valid_cols, uint32_t K);
+// Row-wise kxk: base points at the first tap for this 32-column chunk;
+// tap_off[k] is the float offset of tap k from base; sw=1/2 selects stride load.
+void openhex_w8a8_quantize_taps_k32(uint8_t *wt_tiles, float *wt_scales,
+                                    uint8_t *wt_bias, const float *base,
+                                    const uint32_t *tap_off, uint32_t K, uint32_t sw);
+// Global amax over n floats (HVX vector abs/max).
+float openhex_w8a8_amax_f32(const float *x, size_t n);
+// Row-wise kxk with a single per-tensor activation scale (skips per-chunk max scan).
+void openhex_w8a8_quantize_taps_k32_fixed(uint8_t *wt_tiles, float *wt_scales,
+                                          uint8_t *wt_bias, const float *base,
+                                          const uint32_t *tap_off, uint32_t K,
+                                          uint32_t sw, float act_amax);
 void openhex_w8a8_quantize_im2col_k64(uint8_t *wt_tiles, float *wt_scales,
                                       uint8_t *wt_bias, const float *im2col_k,
                                       uint32_t K);

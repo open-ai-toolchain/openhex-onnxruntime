@@ -65,6 +65,7 @@ int DynConvPrec() {
   if (std::strcmp(e, "fp32") == 0) return 0;
   if (std::strcmp(e, "w8a8") == 0) return 2;
   if (std::strcmp(e, "w4a8") == 0 || std::strcmp(e, "w4") == 0) return 3;
+  if (std::strcmp(e, "hybrid") == 0) return 4;
   return 1;
 }
 
@@ -283,7 +284,16 @@ bool BuildPlanFromTemplate(const HtpGraphTemplate& tpl,
                 const uint64_t row_stride = (static_cast<uint64_t>(need) + 31u) & ~63u;
                 vtcm += static_cast<uint64_t>(Cin * KH) * row_stride * sizeof(float);
               }
-              if (vtcm <= 7u * 1024u * 1024u) {
+              bool want_w8 = true;
+              if (prec == 4) {
+                const int64_t S_ = OH * OW;
+                if (KH == 1 && KW == 1) {
+                  want_w8 = (K >= 256) && (K >= 2 * Cout);
+                } else {
+                  want_w8 = (K >= 1024) && (Cin >= 32) && (S_ <= 256);
+                }
+              }
+              if (vtcm <= 7u * 1024u * 1024u && want_w8) {
                 fits = true;
                 wt = (prec == 3 ? n_rt64 * n_kt * 1024u : tiles_bytes) + scales_bytes;
                 conv_hmx = true;

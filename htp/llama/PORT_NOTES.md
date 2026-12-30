@@ -329,3 +329,32 @@ DSP 内核几乎都依赖：
   - `Q6_Vhf_vmpyacc_VhfVhfVhf` 在 v73 链接器无法选择 intrinsic（LLVM ERROR），不可用；
   - `Q6_Vqf32_vmpy_Vqf32Vqf32` 链式乘加在 v73 语义不符合预期会破坏精度；
   - 省掉权重复制实验仅省 ~4.5ms（ResNet），说明当前瓶颈主要在展开/指令级并行而非 DDR 权重拷贝。
+
+
+## M11（2026-12-30）：HMX INT8 W8A8 路径优化 + hybrid 模式 + QNN A 重测/分析
+- **W8A8 conv 路径优化**：
+  - 修复 W8 rowwise 输入行拷贝尾部（此前仍是标量尾部）→ ResNet W8 139.5→112.4 ms。
+  - 新增直接量化函数（`openhex_w8a8_quantize_1x1_k64` / `quantize_taps_k32` /
+    `quantize_taps_k32_fixed`），去掉 fp32 im2col VTCM 暂存；scale/inv 计算向量化（去掉每 32 lane 标量除法）；
+    1x1 快速路径 full-chunk 展开并一次处理 64 列；rowwise 3x3 用 per-tensor amax 跳过每 chunk max 扫描，
+    并对 4 个 k 行显式展开。
+  - 1x1 W8 chunk 从 64 列扩大到 256 列（8 个 32 列 tile / 4 对），减少 gemm/decode 调用次数。
+  - W8A8 全模型（env `OPENHEX_HTP_CONV_PRECISION=w8a8`）p50：
+    mnist ~0.35ms、mobilenetv2 **33.45ms**、squeezenet **14.99ms**、
+    resnet50_v2 **80.07ms**（初始 139.5ms，-43%）、ssd_mobilenetv1 **75.71ms**；
+    精度：mnist cos .999815 / max_abs .034；mobilenet cos .996824 / max_abs .725；
+    squeezenet cos .999751 / max_abs .323；resnet cos .998571 / max_abs .295；ssd cos .999999 / max_abs .0014。
+    全部在 1% cosine loss KPI 内，但低于 QNN FP16 精度。
+- **Hybrid 模式**（`OPENHEX_HTP_CONV_PRECISION=hybrid`）：仅对形状过滤后更可能受益的层使用 W8
+  （1x1: K>=256 且 K>=2*Cout；3x3: K>=1024、S<=256）；按当前规则选择后 p50
+  mnist .31ms、mobilenetv2 28.04ms、squeezenet 11.62ms、resnet50_v2 68.14ms、ssd 67.58ms；
+  精度介于 FP16 与全 W8 之间（MobileNet cos .998747、ResNet .999657）。默认仍为 FP16（更快且精度更高）。
+- **QNN A 重测与低延迟来源分析**：见 `docs/qnn_native_analysis.md`。
+  关键发现：DLC 为 Float32 图且 `Quantizer command: N/A`，QNN A 实际走 HTP **FP16** 而非 INT8；
+  profile 显示 execute 使用 **4 个 HVX 线程**、NHWC NATIVE 布局、Conv+激活融合、权重打包/VTCM 分配/驻留和
+  UDMA 流式加载；finalize 的 Graph Optimizations 约占 159ms（MobileNetV2）。
+- Apple-to-apple：默认 FP16 C 精度与 QNN A/B（FP16）互有胜负且整体相当/更好：
+  MobileNetV2/ResNet50-v2/ MNIST C 更好，SqueezeNet 余弦略低但同量级，SSD 仅比 B 高 1e-4 max_abs。
+  W8A8 属于更低精度，不应与 QNN FP16 直接比精度；其 1% KPI 通过但默认保留 opt-in。
+- 下一步（若要 INT8 默认且快）：做真正的量化激活流水线（每层激活只量化一次/直接复用 int8 tile，
+  理想情况配 NHWC 内部布局）+ 4 HVX 线程并行，而不是每 conv 重新量化 im2col。

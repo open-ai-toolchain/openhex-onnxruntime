@@ -40,6 +40,7 @@ int ConvPrecisionEnv() {
   if (std::strcmp(e, "fp32") == 0) return 0;
   if (std::strcmp(e, "w8a8") == 0) return 2;
   if (std::strcmp(e, "w4a8") == 0 || std::strcmp(e, "w4") == 0) return 3;
+  if (std::strcmp(e, "hybrid") == 0) return 4;
   return 1;
 }
 
@@ -735,7 +736,18 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
             const int64_t row_stride = (need + 31) & ~int64_t{31};
             vtcm += static_cast<uint64_t>(cin * kh * row_stride) * sizeof(float);
           }
-          if (vtcm <= 7u * 1024u * 1024u) {
+          bool want_w8 = true;
+          if (conv_prec == 4) {
+            const int64_t OH_ = d.odims[2];
+            const int64_t OW_ = d.odims[3];
+            const int64_t S_ = OH_ * OW_;
+            if (kh == 1 && kw == 1) {
+              want_w8 = (K >= 256) && (K >= 2 * Cout);
+            } else {
+              want_w8 = (K >= 1024) && (in0->orig_shape[1] >= 32) && (S_ <= 256);
+            }
+          }
+          if (vtcm <= 7u * 1024u * 1024u && want_w8) {
             w8_conv = true;
             w8_bytes = (conv_prec == 3 ? static_cast<size_t>(n_rt64) * n_kt * 1024u
                                        : tiles_bytes) + scales_bytes;

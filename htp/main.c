@@ -1271,6 +1271,7 @@ static void op_concat(const openhex_htp_desc_t *d) {
 #define CONV_PAD_OFF 64u
 #define CONV_MAX_K 8192u
 static struct { uint32_t rowoff; uint32_t kw; } g_conv_taps[CONV_MAX_K] __attribute__((aligned(64)));
+static uint32_t g_w8_tap_off[CONV_MAX_K] __attribute__((aligned(64)));
 
 static inline HVX_Vector conv_load_sw(const float *p, uint32_t sw) {
   if (sw == 1) return hvx_vmemu(p);
@@ -1661,13 +1662,11 @@ static int op_conv2d_w8a8(const openhex_htp_desc_t *d, int w4) {
   const size_t tiles_bytes = (size_t) n_rt64 * n_kt * 2048u;
   const size_t packed_bytes = (size_t) n_rt64 * n_kt * (w4 ? 1024u : 2048u);
   const size_t scales_bytes = (size_t) n_groups * mc_pad * sizeof(float);
-  const uint32_t n_col_chunk = is_1x1 ? 2u : 1u;
-  const uint32_t chunk_cols = n_col_chunk * 32u;
-  const size_t im2col_bytes = (size_t) n_kt * 32u * chunk_cols * sizeof(float);
-  const size_t b_tiles_bytes = (size_t) n_kt * n_col_chunk * 1024u;
-  const size_t b_scales_bytes = (size_t) n_col_chunk * n_groups * 32u * sizeof(float);
-  const size_t b_bias_bytes = (size_t) n_col_chunk * n_groups * 512u;
-  const size_t out_bytes = (size_t) n_groups * n_rt64 * n_col_chunk * 2u * 2048u;
+  const uint32_t max_col_tiles = is_1x1 ? 8u : 2u;
+  const size_t b_tiles_bytes = (size_t) n_kt * max_col_tiles * 1024u;
+  const size_t b_scales_bytes = (size_t) max_col_tiles * n_groups * 32u * sizeof(float);
+  const size_t b_bias_bytes = (size_t) max_col_tiles * n_groups * 512u;
+  const size_t out_bytes = (size_t) n_groups * n_rt64 * max_col_tiles * 2u * 2048u;
   const uint32_t rows = (uint32_t) (Cin * KH);
   uint32_t row_stride = 0;
   size_t rows_bytes = 0;
@@ -1685,7 +1684,6 @@ static int op_conv2d_w8a8(const openhex_htp_desc_t *d, int w4) {
   uint8_t *v_act = g_vtcm_base + off; off = (off + tiles_bytes + 2047u) & ~(size_t) 2047u;
   float *v_asc = (float *) (g_vtcm_base + off); off = (off + scales_bytes + 2047u) & ~(size_t) 2047u;
   float *v_rows = (float *) (g_vtcm_base + off); off = (off + rows_bytes + 2047u) & ~(size_t) 2047u;
-  float *v_im2col = (float *) (g_vtcm_base + off); off = (off + im2col_bytes + 2047u) & ~(size_t) 2047u;
   uint8_t *v_bt = g_vtcm_base + off; off = (off + b_tiles_bytes + 2047u) & ~(size_t) 2047u;
   float *v_bsc = (float *) (g_vtcm_base + off); off = (off + b_scales_bytes + 2047u) & ~(size_t) 2047u;
   uint8_t *v_bb = g_vtcm_base + off; off = (off + b_bias_bytes + 2047u) & ~(size_t) 2047u;
@@ -1709,14 +1707,17 @@ static int op_conv2d_w8a8(const openhex_htp_desc_t *d, int w4) {
   float clo, chi;
   desc_clamp(d, &clo, &chi);
 
+  float w8_act_amax = 0.0f;
   // Tap table for generic conv (same layout as row-wise FP16 path).
   if (!is_1x1) {
+    w8_act_amax = openhex_w8a8_amax_f32(x, (size_t) Cin * H * W);
     uint32_t kk = 0;
     for (uint32_t ci = 0; ci < (uint32_t) Cin; ++ci)
       for (uint32_t kh = 0; kh < (uint32_t) KH; ++kh)
         for (uint32_t kw = 0; kw < (uint32_t) KW; ++kw, ++kk) {
           g_conv_taps[kk].rowoff = (ci * (uint32_t) KH + kh) * row_stride;
           g_conv_taps[kk].kw = kw;
+          g_w8_tap_off[kk] = g_conv_taps[kk].rowoff + kw;
         }
     for (size_t i = 0; i < (size_t) rows * row_stride; i += 32u) {
       *((HVX_Vector *) (v_rows + i)) = zero;
@@ -1728,31 +1729,23 @@ static int op_conv2d_w8a8(const openhex_htp_desc_t *d, int w4) {
   int use_lock2 = 0;
   if (openhex_hmx_lock(&m, &use_lock2) != 0) return AEE_EFAILED;
   if (is_1x1) {
-    for (uint32_t m0 = 0; m0 < S; m0 += 64u) {
-      const uint32_t valid_cols = (S - m0 < 64u) ? (S - m0) : 64u;
-      for (uint32_t k = 0; k < n_kt * 32u; ++k) {
-        if (k < K) {
-          const float *src = x + (size_t) k * H * W + m0;
-          if (valid_cols >= 64u) {
-            *((HVX_Vector *) (v_im2col + (size_t) k * 64u)) = hvx_vmemu(src);
-            *((HVX_Vector *) (v_im2col + (size_t) k * 64u + 32u)) = hvx_vmemu(src + 32u);
-          } else {
-            float tmp[64] __attribute__((aligned(128)));
-            *((HVX_Vector *) tmp) = zero;
-            *((HVX_Vector *) (tmp + 32u)) = zero;
-            for (uint32_t i = 0; i < valid_cols; ++i) tmp[i] = src[i];
-            *((HVX_Vector *) (v_im2col + (size_t) k * 64u)) = *((const HVX_Vector *) tmp);
-            *((HVX_Vector *) (v_im2col + (size_t) k * 64u + 32u)) =
-                *((const HVX_Vector *) (tmp + 32u));
-          }
-        } else {
-          *((HVX_Vector *) (v_im2col + (size_t) k * 64u)) = zero;
-          *((HVX_Vector *) (v_im2col + (size_t) k * 64u + 32u)) = zero;
-        }
+    const uint32_t chunk_cols = max_col_tiles * 32u;
+    for (uint32_t m0 = 0; m0 < S; m0 += chunk_cols) {
+      const uint32_t valid_cols = (S - m0 < chunk_cols) ? (S - m0) : chunk_cols;
+      const uint32_t pairs = (valid_cols + 63u) / 64u;
+      const uint32_t tiles = pairs * 2u;
+      for (uint32_t pr = 0; pr < pairs; ++pr) {
+        const uint32_t off = pr * 64u;
+        const uint32_t vc = (valid_cols > off) ? ((valid_cols - off < 64u) ? (valid_cols - off) : 64u) : 0u;
+        openhex_w8a8_quantize_1x1_k64(
+            v_bt + (size_t) pr * n_kt * 2048u,
+            v_bsc + (size_t) (pr * 2u) * n_groups * 32u,
+            v_bb + (size_t) (pr * 2u) * n_groups * 512u,
+            x, (uint32_t) Cin, (uint32_t) (H * W), m0 + off, vc, K);
       }
-      openhex_w8a8_quantize_im2col_k64(v_bt, v_bsc, v_bb, v_im2col, K);
-      openhex_w8a8_gemm_core(v_out, v_act, v_asc, v_bt, v_bsc, v_bb, M, 64u, K);
-      openhex_w8a8_decode_out(out, S, m0, v_out, 2u, v_asc, v_bsc,
+      openhex_w8a8_gemm_core(v_out, v_act, v_asc, v_bt, v_bsc, v_bb,
+                             M, tiles * 32u, K);
+      openhex_w8a8_decode_out(out, S, m0, v_out, tiles, v_asc, v_bsc,
                               M, valid_cols, K, bias, row_scale, NULL, clo, chi);
     }
   } else {
@@ -1765,25 +1758,28 @@ static int op_conv2d_w8a8(const openhex_htp_desc_t *d, int w4) {
           if (ih >= 0 && ih < (int32_t) H) {
             const float *src = x + ((size_t) ci * H + (size_t) ih) * W;
             for (; i + 32u <= (uint32_t) W; i += 32u) *((HVX_Vector *) (dst + i)) = hvx_vmemu(src + i);
-            for (; i < (uint32_t) W; ++i) dst[i] = src[i];
+            if (i < (uint32_t) W) {
+              const uint32_t rem = (uint32_t) W - i;
+              const size_t src_off = ((size_t) ci * H + (size_t) ih) * W + i;
+              if (src_off + 32u <= (size_t) Cin * H * W) {
+                hvx_vec_store_u(dst + i, rem * 4u, hvx_vmemu(src + i));
+              } else {
+                for (uint32_t j = 0; j < rem; ++j) dst[i + j] = src[i + j];
+              }
+            }
           } else {
             for (; i + 32u <= (uint32_t) W; i += 32u) *((HVX_Vector *) (dst + i)) = zero;
-            for (; i < (uint32_t) W; ++i) dst[i] = 0.0f;
+            if (i < (uint32_t) W) {
+              hvx_vec_store_u(dst + i, ((uint32_t) W - i) * 4u, zero);
+            }
           }
         }
       }
       for (uint32_t ow0 = 0; ow0 < (uint32_t) OW; ow0 += 32u) {
         const uint32_t valid_cols = ((uint32_t) OW - ow0 < 32u) ? ((uint32_t) OW - ow0) : 32u;
-        for (uint32_t k = 0; k < n_kt * 32u; ++k) {
-          HVX_Vector v = zero;
-          if (k < K) {
-            const float *p = v_rows + g_conv_taps[k].rowoff + CONV_PAD_OFF +
-                             (size_t) (ow0 * sw) - pl + g_conv_taps[k].kw;
-            v = conv_load_sw(p, sw);
-          }
-          *((HVX_Vector *) (v_im2col + (size_t) k * 32u)) = v;
-        }
-        openhex_w8a8_quantize_im2col_k32(v_bt, v_bsc, v_bb, v_im2col, K);
+        const float *base = v_rows + CONV_PAD_OFF + (size_t) (ow0 * sw) - pl;
+        openhex_w8a8_quantize_taps_k32_fixed(v_bt, v_bsc, v_bb, base, g_w8_tap_off,
+                                             K, sw, w8_act_amax);
         openhex_w8a8_gemm_core(v_out, v_act, v_asc, v_bt, v_bsc, v_bb, M, 32u, K);
         openhex_w8a8_decode_out(out, S, oh * (uint32_t) OW + ow0, v_out, 1u, v_asc, v_bsc,
                                 M, valid_cols, K, bias, row_scale, NULL, clo, chi);

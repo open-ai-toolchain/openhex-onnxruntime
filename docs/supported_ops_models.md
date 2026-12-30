@@ -32,7 +32,8 @@ Host planner (`src/openhex_ep/htp/ort_htp_plan.cc`, `htp_dynamic.cc`) supports s
 - Gemm (transB=1, alpha=beta=1, 2D weight initializer, optional 1D bias): HMX FP16. MatMul remains FP32.
 - Dynamic-shape graphs (SSD): eligible Convs converted to HMX at runtime plan build; remaining supported ops run on FP32 HVX/scalar kernels.
 - Still FP32: Relu/Clip/Sigmoid/Tanh/Softmax, Add/Sub/Mul/Div (HVX for equal shapes; scalar for broadcast), MaxPool/AveragePool/GlobalAveragePool, BatchNormalization, Concat, Reshape/Identity/MatMul/Gemm fallback, SSD CPU fallback (Loop/NMS/Cast/shape ops).
-- Experimental (opt-in via `OPENHEX_HTP_CONV_PRECISION=w8a8|w4a8`, default `fp16`): HMX INT8 W8A8 conv (swapped-u8-weights orientation) and INT4 packed-weight conv (same int8 core, nibble-packed weights expanded on DSP). Device synthetic tests pass; full MobileNetV2/SqueezeNet accuracy/latency do not yet meet v0.2 targets (see PORT_NOTES M3).
+- Historical experimental dynamic quantization (`OPENHEX_HTP_CONV_PRECISION=w8a8|w4a8`) was moved out of the runtime in M13 to `quant/htp/` and is no longer compiled into `libopenhex-htp-v73.so`; see `quant/README.md`.
+- M13 experimental fixed-scale QDQ INT8 Conv path (`OPENHEX_QDQ_INT8=1`) uses model-provided fixed scales/zero-points and `htp/hmx_qdq_core.*`; see `docs/qdq_support.md`.
 
 ## Known limits (v0.1)
 - HTP kernels are scalar/compiler-auto-vectorized FP32 reference kernels (no hand-tuned HVX/HMX intrinsics, no FP16/QDQ), so C latency is much slower than QNN HTP (see report caveats).

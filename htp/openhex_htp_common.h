@@ -33,6 +33,8 @@ enum openhex_htp_op {
   OPENHEX_HTP_OP_DEQUANTIZE_LINEAR = 20,
   OPENHEX_HTP_OP_TRANSPOSE_F32 = 21,
   OPENHEX_HTP_OP_QDQ_F32 = 22,
+  OPENHEX_HTP_OP_QDQ_PACK_CONV_W = 110,
+  OPENHEX_HTP_OP_QDQ_CONV = 111,
   OPENHEX_HTP_OP_CACHE_SYNC_FULL = 99,
 
   // HMX FP16 tile GEMM primitives (v0.2)
@@ -41,11 +43,6 @@ enum openhex_htp_op {
   OPENHEX_HTP_OP_HMX_PACK_ACT_F32 = 102,
   OPENHEX_HTP_OP_CONV2D_HMX_F16 = 103,
   OPENHEX_HTP_OP_GEMM_HMX_F16 = 104,
-  OPENHEX_HTP_OP_W8A8_GEMM_F32 = 105,  // test/prototype: fp32 inputs quantized to W8A8 on DSP
-  OPENHEX_HTP_OP_W8A8_PACK_CONV_W = 106,  // prepack fp32 conv weights -> u8 act tiles + scales
-  OPENHEX_HTP_OP_W8A8_CONV = 107,         // mixed-precision conv: W8A8 HMX int compute
-  OPENHEX_HTP_OP_W4A8_PACK_CONV_W = 108,  // prepack fp32 conv weights -> packed int4 tiles + scales
-  OPENHEX_HTP_OP_W4A8_CONV = 109,         // mixed-precision conv: W4A8 (INT4 weights, HMX int8 compute)
   OPENHEX_HTP_OP_EXEC_CHAIN = 200,        // execute array of descriptors in one FastRPC call
 };
 

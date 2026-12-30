@@ -67,8 +67,6 @@ void FuseActivationEpilogues(HtpGraphPlan& plan) {
       case OPENHEX_HTP_OP_SUB_F32:
       case OPENHEX_HTP_OP_MUL_F32:
       case OPENHEX_HTP_OP_DIV_F32:
-      case OPENHEX_HTP_OP_W8A8_CONV:
-      case OPENHEX_HTP_OP_W4A8_CONV:
         ok = true;
         break;
       default:
@@ -112,7 +110,10 @@ bool HtpExecState::Init(HtpSession& session, const HtpGraphPlan& plan) {
     if (plan.tensor_alias.count(kv.first)) continue;
     end = AlignUp(end, t.raw_bytes ? size_t{2048} : kTensorAlign);
     rel[kv.first] = end;
-    end += t.raw_bytes ? t.raw_bytes : t.numel * sizeof(float);
+    const size_t sz = t.raw_bytes ? t.raw_bytes
+                                  : (t.init_data.size() ? t.init_data.size()
+                                                        : t.numel * sizeof(float));
+    end += sz;
   }
   end = AlignUp(end, kTensorAlign);
   const size_t rel_chain = end;
@@ -140,7 +141,7 @@ bool HtpExecState::Init(HtpSession& session, const HtpGraphPlan& plan) {
   char* base = static_cast<char*>(session.arena().host);
   for (const auto& kv : plan.tensors) {
     const auto& t = kv.second;
-    if (!t.is_initializer || !t.is_float) continue;
+    if (!t.is_initializer || t.init_data.empty()) continue;
     auto it = offsets.find(kv.first);
     if (it == offsets.end()) continue;
     std::memcpy(base + it->second, t.init_data.data(), t.init_data.size());

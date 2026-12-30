@@ -20,7 +20,7 @@ mkdir -p "$OUT"
 # Ensure the batch=1 QDQ static ONNX artifacts exist.
 for m in mnist-12-qdq mobilenetv2-12-qdq squeezenet1.0-13-qdq resnet50-v1-12-qdq efficientnet-lite4-11-qdq; do
   if [[ ! -f "$ROOT/artifacts/quant_models/${m}-static.onnx" ]]; then
-    python3 "$ROOT/scripts/eval/prepare_qdq_models.py"
+    python3 "$ROOT/quant/model_prep/prepare_qdq_models.py"
     break
   fi
 done

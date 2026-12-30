@@ -373,7 +373,7 @@ DSP 内核几乎都依赖：
     MatMul axis=1）折叠为 FLOAT initializer，保留官方 QDQ 权重/scale/zero_point；
   - 自动把单消费者且 scale/zp 相同的 Q->DQ 对融合为 QDQ_F32（MobileNet 61/66、ResNet 70/74、
     EfficientNet 114/119、SqueezeNet 31/39、MNIST 6/8）。
-- **模型准备**（`scripts/eval/convert_qoperator_to_qdq.py`、`prepare_qdq_models.py`）：
+- **模型准备**（原 `scripts/eval/`，M13 已移至 `quant/model_prep/`）：
   - MNIST 无官方 QDQ，按官方 `mnist-12-int8.onnx`（QOperator）确定性重写为等价 QDQ
     （保留权重/scale/zp；官方 `mnist-12-int8` 与派生 QDQ 在 ONNX Zoo 测试输入上输出完全一致）；
   - MobileNetV2/ResNet50 固定 batch=1；SqueezeNet/EfficientNet 原生 batch=1；统一 ORT basic
@@ -425,3 +425,44 @@ DSP 内核几乎都依赖：
   EfficientNet<3.63ms）。
 - 脚本：`scripts/eval/convert_qnn_qdq_models.sh`（生成 `artifacts/qnn_models_qdq/*.dlc`）；
   文档：`docs/int8_baseline.md`。
+
+
+## M13（2026-12-30）：量化代码迁移到 quant/ + 固定 scale INT8 QDQ 执行优化（实验）
+- **量化代码移出 runtime**（架构清理）：
+  - 新建顶层 `quant/`：
+    - `quant/htp/hmx_w8a8_core.{c,h}`（原 `htp/` 的动态 W8A8/W4A8 量化核心，不再编译进 runtime）；
+    - `quant/model_prep/convert_qoperator_to_qdq.py`、`prepare_qdq_models.py`（模型量化准备脚本）；
+    - `quant/tests/test_w8a8.c`（原 `tests/htp/test_w8a8.c`）；
+    - `quant/README.md`（后续 AIMET/PTQ/QAT/校准等量化功能扩写入口）。
+  - runtime 删除旧 `OPENHEX_HTP_CONV_PRECISION=w8a8|w4a8|hybrid` 动态量化分支及
+    `W8A8_*`/`W4A8_*` op：`htp/main.c`、`htp/openhex_htp_common.h`、`htp/CMakeLists.txt`、
+    `ort_htp_plan.cc`、`htp_dynamic.cc`、`htp_executor.cc`。FP16 HMX 默认路径与功能版 QDQ
+    路径保持不变并复测通过（device p50: MNIST .408 / MobileNet 87.25 / SqueezeNet 24.45 /
+    ResNet50 182.76 / EfficientNet 740.2ms，与 M12 一致；输出精度一致）。
+  - 文档/脚本路径同步更新（`quant/model_prep/prepare_qdq_models.py` 等）。
+- **固定 scale INT8 QDQ Conv 实验路径**（新增 `htp/hmx_qdq_core.{c,h}` + ops
+  `QDQ_PACK_CONV_W=110` / `QDQ_CONV=111`）：
+  - Planner 识别 `DQ(x_q) -> Conv(int8 weight, int32 bias DQ) -> Q(q_y)` 模式（要求
+    group=1、dilation=1、stride 1/2、static batch1），权重直接从模型 int8 initializer
+    prepack 到 HMX int8 tile；输入输出激活使用模型固定 scale/zero-point，输出直接
+    requantize 为 uint8，跳过 Conv 输出 Q 与下一层输入 DQ；MaxPool/Concat/Add 边界仍走
+    原 DQ/Q 功能算子。按 VTCM 预算自适应选择空间 chunk batching（最多 8 个 32-col tile）。
+  - **关键精度发现**：
+    1. 踩坑：HMX special math 输出为 16-bit 定点，`hmx_w8a8_emit_scales_and_bias` 的
+       `p` 由 B 操作数 l1 决定；最初用 B=q_x-128，当激活集中在 zero_point（大量 q_x=0）
+       时 l1 极大 → p 增大 → 解码步长变大，SqueezeNet 输出错乱。
+    2. 修复：将 `D = q_x - zp_x` 精确分解为 `B0 + 128*C1`，B0∈[-64,63]、C1∈[-2,2]
+       （均适合 HMX S8，且零激活为 0 不会放大 l1），第二项用同一权重 A tile 再跑一次
+       HMX GEMM（仅 C1 非零时），decode 时把 C1 部分乘 128 合并后直接 requantize 到 q_y。
+       修正后 synthetic QDQ conv（任意 zero_point）与 ORT 误差 ≤1 输出 LSB；SqueezeNet
+       确定性输入 argmax 728/728、cos 0.99994；MobileNet/ResNet/EfficientNet 输出 argmax
+       与 ORT 一致（cos 0.985/0.998/0.9993）。
+    3. Stride2 行卷积的标量字节 gather 从 VTCM 读极慢（首层 Conv 19.9ms）；改为
+       `Q6_W_vdeal_VVR(hi,lo,-1)` 向量偶字节抽取 + 行缓冲 384B margin 后，首层 Conv
+       19.9→6.6ms，整网 SqueezeNet 45→30ms；随后 `qdq_sqzconv0` 单 conv 到 4.7ms（profile）。
+  - **当前瓶颈与现状**：完整功能正确，但端到端仍慢于默认 float-QDQ 功能路径
+    （SqueezeNet ~30ms vs 23ms、MobileNet ~105 vs 87、ResNet ~326 vs 183、EfficientNet
+    ~760 vs 740ms），所以暂以环境变量 `OPENHEX_QDQ_INT8=1` opt-in 保留，默认不启用。
+    profile 显示主要开销在输出 tile 的 qf32 decode/requant（每输出一次浮点缩放链）以及
+    MaxPool/Concat/Add 边界的 DQ/Q 浮点 pass；下一步需实现 HMX 输出定点直接 requant
+    /更快的整数 decode，以及 uint8 域 MaxPool/Concat/Add 以消除 DQ/Q 边界。

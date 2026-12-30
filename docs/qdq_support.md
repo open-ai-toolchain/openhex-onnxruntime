@@ -28,11 +28,11 @@ chosen because it only needed input `Transpose`, `AveragePool`, `Squeeze`, `MatM
 source scripts/env/openhex_env.sh
 # downloads/quant_models/ contains the official .onnx files from onnx/models
 # (downloads are gitignored; MNIST has no official QDQ so it is rewritten deterministically).
-python3 scripts/eval/prepare_qdq_models.py
+python3 quant/model_prep/prepare_qdq_models.py
 # -> artifacts/quant_models/*-static.onnx (ORT basic optimization + inferred value_info)
 ```
 
-`prepare_qdq_models.py` calls `scripts/eval/convert_qoperator_to_qdq.py` for MNIST. The
+`prepare_qdq_models.py` calls `quant/model_prep/convert_qoperator_to_qdq.py` for MNIST. The
 rewrite keeps the official quantized convolution/MatMul weights, activation and weight
 scales, zero points, and int32 bias scales unchanged, emitting explicit
 `QuantizeLinear`/`DequantizeLinear` nodes around `Conv`/`MatMul`/`Add` with a per-axis
@@ -158,3 +158,24 @@ FP32 77.70%), MNIST-12-int8 top-1 error 1.1%.
    above.
 4. After C INT8 latency reaches/exceeds QNN, integrate the open-source Qualcomm AIMET
    PTQ/QAT pipeline to produce/validate our own quantized models on the same locked set.
+
+
+## M13 update: quantization code separated; fixed-scale INT8 path (experimental)
+
+- Quantization/model-preparation code now lives in `quant/` (`quant/model_prep/`,
+  `quant/htp/hmx_w8a8_core.*`, `quant/tests/test_w8a8.c`); the old runtime
+  `OPENHEX_HTP_CONV_PRECISION` dynamic W8A8/W4A8 hooks were removed from the production
+  DSP/planner code (see `quant/README.md`).
+- New fixed-scale QDQ execution engine under active optimization:
+  `htp/hmx_qdq_core.{c,h}` + `OPENHEX_HTP_OP_QDQ_PACK_CONV_W` /
+  `OPENHEX_HTP_OP_QDQ_CONV`. Planner fuses `DQ(q_x)->Conv(int8 weights)->Q(q_y)` patterns
+  and writes uint8 outputs directly using model-provided scales/zero-points. Activation
+  values are decomposed exactly as `q_x - zp_x = B0 + 128*C1` (`B0` in [-64,63], `C1` in
+  [-2,2]) so the HMX special-math 16-bit output normalization stays precise even when
+  zero_point is far from 128.
+- It is currently opt-in via `OPENHEX_QDQ_INT8=1` (default keeps the functional float-QDQ
+  path until the INT8 decode/requant and plumbing overhead are reduced). Microbenchmark:
+  SqueezeNet first 3x3 stride-2 conv 19.9 ms -> 4.7 ms; end-to-end SqueezeNet with the
+  opt-in path ~30 ms vs ~23 ms default (decode/packing and remaining Q/DQ boundaries are
+  the current bottlenecks). Correctness: deterministic SqueezeNet argmax 728 matches ORT
+  (cos 0.99994); synthetic QDQ conv tests match to 1 output LSB.

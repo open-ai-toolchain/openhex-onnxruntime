@@ -33,17 +33,6 @@ bool HmxDisabled() {
   return disabled;
 }
 
-// 0=off(fp32 fallback), 1=fp16 HMX (default), 2=w8a8 HMX, 3=w4a8 HMX
-int ConvPrecisionEnv() {
-  const char* e = std::getenv("OPENHEX_HTP_CONV_PRECISION");
-  if (!e || !*e) return 1;
-  if (std::strcmp(e, "fp32") == 0) return 0;
-  if (std::strcmp(e, "w8a8") == 0) return 2;
-  if (std::strcmp(e, "w4a8") == 0 || std::strcmp(e, "w4") == 0) return 3;
-  if (std::strcmp(e, "hybrid") == 0) return 4;
-  return 1;
-}
-
 bool HmxConvDisabled() {
   static const bool disabled = std::getenv("OPENHEX_HTP_NO_HMX_CONV") != nullptr;
   return disabled;
@@ -192,6 +181,23 @@ bool LoadInitializer(const TensorProto& tp, int elem_type, HtpTensorPlan& t) {
              elem_type == ONNX_NAMESPACE::TensorProto_DataType_INT32) {
     const size_t eb = (elem_type == ONNX_NAMESPACE::TensorProto_DataType_INT32) ? 4u : 1u;
     t.raw_bytes = t.numel * eb;
+    t.init_data.resize(t.raw_bytes);
+    if (tp.raw_data().size() == t.raw_bytes) {
+      std::memcpy(t.init_data.data(), tp.raw_data().data(), t.raw_bytes);
+    } else if (elem_type == ONNX_NAMESPACE::TensorProto_DataType_INT32 &&
+               static_cast<size_t>(tp.int32_data_size()) == t.numel) {
+      for (size_t i = 0; i < t.numel; ++i) {
+        int32_t v = tp.int32_data(static_cast<int>(i));
+        std::memcpy(t.init_data.data() + i * 4u, &v, 4u);
+      }
+    } else if (static_cast<size_t>(tp.int32_data_size()) == t.numel) {
+      for (size_t i = 0; i < t.numel; ++i) {
+        int8_t v = static_cast<int8_t>(tp.int32_data(static_cast<int>(i)));
+        std::memcpy(t.init_data.data() + i, &v, 1u);
+      }
+    } else {
+      t.init_data.clear();
+    }
   } else {
     return false;
   }
@@ -404,6 +410,25 @@ bool FoldDequantizeConstant(const GraphViewer& graph, const Node& node, const Te
   std::memcpy(ft.init_data.data(), out.data(), numel * sizeof(float));
   plan.tensors[out_name] = std::move(ft);
   return true;
+}
+
+std::string AddFloatInitializer(HtpGraphPlan& plan, const std::string& base,
+                                const std::vector<float>& vals,
+                                const std::vector<int64_t>& shape) {
+  std::string name = base;
+  while (plan.tensors.count(name)) name += "_";
+  HtpTensorPlan t;
+  t.orig_shape = shape;
+  t.shape4 = Pad4(shape);
+  t.numel = vals.size();
+  t.is_float = true;
+  t.is_initializer = true;
+  t.init_data.resize(vals.size() * sizeof(float));
+  if (!vals.empty()) {
+    std::memcpy(t.init_data.data(), vals.data(), vals.size() * sizeof(float));
+  }
+  plan.tensors.emplace(name, std::move(t));
+  return name;
 }
 
 }  // namespace
@@ -690,6 +715,323 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       folded_bn_nodes.insert(bn);
     }
   }
+  // Detect fixed-scale QDQ Conv patterns (official ONNX Model Zoo QDQ models):
+  //   DQ(x_q) -> Conv(w_dq, b_dq) -> Q(y_q) -> DQ(...)
+  // The fused kernel consumes uint8 q_x directly, uses prepacked int8 weights and
+  // writes requantized uint8 q_y directly (skipping the Q/DQ float boundary).
+  struct QdqConvInfo {
+    std::string x_q_name;
+    std::string w_init_name;
+    std::string out_q_name;
+    std::vector<int64_t> x_shape;
+    std::vector<int64_t> w_shape;
+    std::vector<float> w_scale;
+    std::vector<float> eff_bias;
+    uint32_t Cout = 0;
+    uint32_t K = 0;
+    float x_scale = 0.0f;
+    int x_zp = 0;
+    float y_scale = 0.0f;
+    int y_zp = 0;
+    uint32_t max_col_tiles = 1;
+  };
+  std::unordered_map<const Node*, QdqConvInfo> qdq_convs;
+  std::unordered_set<const Node*> qdq_skip_nodes;
+  // Fixed-scale INT8 QDQ conv execution is experimental/opt-in until the
+  // decode/packing path is faster than the functional float-QDQ path.
+  const bool enable_qdq_int8 = (std::getenv("OPENHEX_QDQ_INT8") != nullptr);
+  if (enable_qdq_int8) {
+    std::unordered_map<std::string, const Node*> prod;
+    std::unordered_set<std::string> graph_outs;
+    for (const NodeArg* a : graph.GetOutputs()) {
+      if (a && a->Exists()) graph_outs.insert(a->Name());
+    }
+    for (auto idx : graph.GetNodesInTopologicalOrder()) {
+      const Node* n = graph.GetNode(idx);
+      if (!n) continue;
+      for (const NodeArg* o : n->OutputDefs()) {
+        if (o && o->Exists()) prod[o->Name()] = n;
+      }
+    }
+    auto read_init_floats = [&](const std::string& name, std::vector<float>& out) -> bool {
+      const TensorProto* tp = graph.GetConstantInitializer(name, true);
+      return tp && ReadTensorFloats(*tp, out);
+    };
+    auto read_init_ints = [&](const std::string& name, std::vector<int64_t>& out) -> bool {
+      const TensorProto* tp = graph.GetConstantInitializer(name, true);
+      return tp && ReadTensorInts(*tp, out);
+    };
+    auto arg_name = [](const NodeArg* a) -> std::string {
+      return (a && a->Exists()) ? a->Name() : "";
+    };
+
+    for (auto idx : graph.GetNodesInTopologicalOrder()) {
+      const Node* conv = graph.GetNode(idx);
+      if (!conv || conv->OpType() != "Conv") continue;
+      const auto& ins = conv->InputDefs();
+      if (ins.size() < 2 || ins.size() > 3 || !ins[0] || !ins[0]->Exists() ||
+          !ins[1] || !ins[1]->Exists()) {
+        continue;
+      }
+      if (conv->OutputDefs().size() != 1 || !conv->OutputDefs()[0] ||
+          !conv->OutputDefs()[0]->Exists()) {
+        continue;
+      }
+      const std::string conv_out = conv->OutputDefs()[0]->Name();
+      if (graph_outs.count(conv_out)) continue;
+      std::vector<int64_t> out_dims;
+      int out_et = 0;
+      if (!GetShapeInfo(conv->OutputDefs()[0], out_dims, out_et) ||
+          out_et != ONNX_NAMESPACE::TensorProto_DataType_FLOAT || out_dims.size() != 4) {
+        continue;
+      }
+      // Conv attributes: only group=1, dilation=1, stride 1/2.
+      if (AttrInt(*conv, "group", 1) != 1) continue;
+      auto strides = AttrInts(*conv, "strides", {1, 1});
+      auto dilations = AttrInts(*conv, "dilations", {1, 1});
+      auto pads = AttrInts(*conv, "pads", {0, 0, 0, 0});
+      if (strides.size() < 2 || dilations.size() < 2 || pads.size() != 4) continue;
+      const int64_t sh = strides[0], sw = strides[1];
+      if (sh <= 0 || sw <= 0 || (sw != 1 && sw != 2) ||
+          dilations[0] != 1 || dilations[1] != 1) {
+        continue;
+      }
+      // Input activation DQ.
+      auto pit = prod.find(ins[0]->Name());
+      if (pit == prod.end() || !pit->second || pit->second->OpType() != "DequantizeLinear") {
+        continue;
+      }
+      const Node* xdq = pit->second;
+      if (xdq->InputDefs().size() < 2 || !xdq->InputDefs()[0] ||
+          !xdq->InputDefs()[0]->Exists()) {
+        continue;
+      }
+      const std::string x_q_name = xdq->InputDefs()[0]->Name();
+      const NodeArg* xq_arg = graph.GetNodeArg(x_q_name);
+      std::vector<int64_t> x_dims;
+      int x_q_et = 0;
+      if (!GetShapeInfo(xq_arg, x_dims, x_q_et)) continue;
+      {
+        const auto* tp = xq_arg ? xq_arg->TypeAsProto() : nullptr;
+        if (!tp || !tp->has_tensor_type()) continue;
+        x_q_et = tp->tensor_type().elem_type();
+      }
+      if (x_q_et != ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
+          x_dims.size() != 4 || x_dims[0] != 1) {
+        continue;
+      }
+      float x_scale = 0.0f;
+      int64_t x_zp = 0;
+      if (!ReadScalarFloatGraph(graph, arg_name(xdq->InputDefs()[1]), &x_scale)) continue;
+      if (xdq->InputDefs().size() > 2 && xdq->InputDefs()[2] &&
+          xdq->InputDefs()[2]->Exists()) {
+        if (!ReadScalarIntGraph(graph, arg_name(xdq->InputDefs()[2]), &x_zp, nullptr)) continue;
+      }
+      // Weight DQ: constant int8 initializer (zp must be 0), scale scalar or per-Cout.
+      auto wit = prod.find(ins[1]->Name());
+      if (wit == prod.end() || !wit->second || wit->second->OpType() != "DequantizeLinear") {
+        continue;
+      }
+      const Node* wdq = wit->second;
+      if (wdq->InputDefs().size() < 2 || !wdq->InputDefs()[0] ||
+          !wdq->InputDefs()[0]->Exists()) {
+        continue;
+      }
+      const std::string w_init_name = wdq->InputDefs()[0]->Name();
+      const TensorProto* wtp = graph.GetConstantInitializer(w_init_name, true);
+      if (!wtp || wtp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_INT8 ||
+          wtp->dims_size() != 4) {
+        continue;
+      }
+      std::vector<int64_t> w_shape(wtp->dims().begin(), wtp->dims().end());
+      const int64_t Cin = x_dims[1];
+      const int64_t Cout = w_shape[0];
+      const int64_t KH = w_shape[2], KW = w_shape[3];
+      if (w_shape[1] != Cin || Cout <= 0 || KH <= 0 || KW <= 0 || Cout != out_dims[1] ||
+          out_dims[0] != 1) {
+        continue;
+      }
+      const int64_t K64 = Cin * KH * KW;
+      if (K64 <= 0 || K64 > 8192) continue;
+      const uint32_t K = static_cast<uint32_t>(K64);
+      std::vector<float> w_scales_in;
+      std::vector<int64_t> w_zps_in;
+      if (!read_init_floats(arg_name(wdq->InputDefs()[1]), w_scales_in) || w_scales_in.empty()) {
+        continue;
+      }
+      if (wdq->InputDefs().size() > 2 && wdq->InputDefs()[2] &&
+          wdq->InputDefs()[2]->Exists()) {
+        if (!read_init_ints(arg_name(wdq->InputDefs()[2]), w_zps_in)) continue;
+      } else {
+        w_zps_in.assign(1, 0);
+      }
+      if (w_zps_in.empty() || (w_zps_in.size() != 1 && w_zps_in.size() != static_cast<size_t>(Cout))) {
+        continue;
+      }
+      bool w_zp_zero = true;
+      for (int64_t z : w_zps_in) {
+        if (z != 0) { w_zp_zero = false; break; }
+      }
+      if (!w_zp_zero) continue;
+      if (w_scales_in.size() != 1 && w_scales_in.size() != static_cast<size_t>(Cout)) continue;
+      std::vector<float> w_scale(static_cast<size_t>(Cout));
+      for (int64_t c = 0; c < Cout; ++c) {
+        w_scale[static_cast<size_t>(c)] =
+            (w_scales_in.size() == 1) ? w_scales_in[0] : w_scales_in[static_cast<size_t>(c)];
+      }
+      // Bias (optional): DQ(int32 constant) or float initializer.
+      std::vector<float> bias_real(static_cast<size_t>(Cout), 0.0f);
+      const Node* bdq = nullptr;
+      if (ins.size() > 2 && ins[2] && ins[2]->Exists()) {
+        const std::string bname = ins[2]->Name();
+        auto bit = prod.find(bname);
+        if (bit != prod.end() && bit->second && bit->second->OpType() == "DequantizeLinear") {
+          bdq = bit->second;
+          if (bdq->InputDefs().size() < 2 || !bdq->InputDefs()[0] ||
+              !bdq->InputDefs()[0]->Exists()) {
+            continue;
+          }
+          const TensorProto* bqtp =
+              graph.GetConstantInitializer(bdq->InputDefs()[0]->Name(), true);
+          if (!bqtp || bqtp->data_type() != ONNX_NAMESPACE::TensorProto_DataType_INT32) {
+            bdq = nullptr;
+          } else {
+            std::vector<int64_t> bq;
+            std::vector<float> bs;
+            std::vector<int64_t> bz;
+            if (!ReadTensorInts(*bqtp, bq) || bq.size() != static_cast<size_t>(Cout)) {
+              bdq = nullptr;
+            } else if (!read_init_floats(arg_name(bdq->InputDefs()[1]), bs) || bs.empty() ||
+                       (bs.size() != 1 && bs.size() != static_cast<size_t>(Cout))) {
+              bdq = nullptr;
+            } else if (!read_init_ints(arg_name(bdq->InputDefs()[2]), bz) || bz.empty() ||
+                       (bz.size() != 1 && bz.size() != static_cast<size_t>(Cout))) {
+              bdq = nullptr;
+            } else {
+              for (int64_t c = 0; c < Cout; ++c) {
+                const float sc = (bs.size() == 1) ? bs[0] : bs[static_cast<size_t>(c)];
+                const int64_t z = (bz.size() == 1) ? bz[0] : bz[static_cast<size_t>(c)];
+                bias_real[static_cast<size_t>(c)] =
+                    static_cast<float>(bq[static_cast<size_t>(c)] - z) * sc;
+              }
+            }
+          }
+        } else {
+          const TensorProto* btp = graph.GetConstantInitializer(bname, true);
+          std::vector<float> bf;
+          if (!btp || !ReadTensorFloats(*btp, bf) || bf.size() != static_cast<size_t>(Cout)) {
+            continue;
+          }
+          bias_real = bf;
+        }
+        if (bdq == nullptr && !graph.GetConstantInitializer(bname, true)) continue;
+      }
+      // Output QuantizeLinear (single consumer of Conv output).
+      auto cons = graph.GetConsumerNodes(conv_out);
+      if (cons.size() != 1 || !cons[0] || cons[0]->OpType() != "QuantizeLinear") continue;
+      const Node* out_q = cons[0];
+      if (out_q->OutputDefs().size() != 1 || !out_q->OutputDefs()[0] ||
+          !out_q->OutputDefs()[0]->Exists()) {
+        continue;
+      }
+      const std::string out_q_name = out_q->OutputDefs()[0]->Name();
+      if (graph_outs.count(out_q_name)) continue;
+      const auto* oqtp = out_q->OutputDefs()[0]->TypeAsProto();
+      if (!oqtp || !oqtp->has_tensor_type() ||
+          oqtp->tensor_type().elem_type() != ONNX_NAMESPACE::TensorProto_DataType_UINT8) {
+        continue;
+      }
+      float y_scale = 0.0f;
+      int64_t y_zp = 0;
+      if (!ReadScalarFloatGraph(graph, arg_name(out_q->InputDefs()[1]), &y_scale)) continue;
+      if (out_q->InputDefs().size() > 2 && out_q->InputDefs()[2] &&
+          out_q->InputDefs()[2]->Exists()) {
+        if (!ReadScalarIntGraph(graph, arg_name(out_q->InputDefs()[2]), &y_zp, nullptr)) continue;
+      }
+      // With the centered B0 + 128*C1 decomposition (q_x - zp_x), the
+      // effective bias is just the real model bias (no activation-offset term).
+      std::vector<float> eff_bias = bias_real;
+      // VTCM budget check matching op_conv2d_qdq().
+      const bool pads_zero = (AttrString(*conv, "auto_pad", "NOTSET") == "NOTSET" &&
+                              pads[0] == 0 && pads[1] == 0 && pads[2] == 0 && pads[3] == 0);
+      const bool is_1x1 = (KH == 1 && KW == 1 && sh == 1 && sw == 1 && pads_zero);
+      const uint32_t n_kt = (K + 31u) / 32u;
+      const uint32_t n_groups = (n_kt + 63u) / 64u;
+      const uint32_t n_rt64 = static_cast<uint32_t>((Cout + 63) / 64);
+      const uint32_t mc_pad = n_rt64 * 64u;
+      const size_t tiles_bytes = static_cast<size_t>(n_rt64) * n_kt * 2048u;
+      const size_t scales_bytes = static_cast<size_t>(n_groups) * mc_pad * sizeof(float);
+      const uint32_t max_col_cands[4] = {8u, 4u, 2u, 1u};
+      uint32_t max_col_tiles = 0;
+      size_t rows_bytes = 0;
+      if (!is_1x1) {
+        const uint32_t W = static_cast<uint32_t>(x_dims[3]);
+        const uint32_t OW = static_cast<uint32_t>(out_dims[3]);
+        const uint32_t KW_u = static_cast<uint32_t>(KW);
+        uint32_t need = 64u + W;
+        uint32_t need2 = 64u + (OW - 1u) * static_cast<uint32_t>(sw) + (KW_u - 1u) + 1u + 384u;
+        if (need2 > need) need = need2;
+        const uint32_t row_stride = (need + 127u) & ~127u;
+        rows_bytes = static_cast<size_t>(Cin) * static_cast<size_t>(KH) * row_stride;
+      }
+      for (uint32_t mc : max_col_cands) {
+        if (is_1x1 && mc < 2u) continue;
+        const size_t b_tiles_bytes = static_cast<size_t>(n_kt) * mc * 1024u;
+        const size_t b_scales_bytes = static_cast<size_t>(mc) * n_groups * 32u * sizeof(float);
+        const size_t b_bias_bytes = static_cast<size_t>(mc) * n_groups * 512u;
+        const size_t out_bytes = static_cast<size_t>(n_groups) * n_rt64 * mc * 2u * 2048u;
+        size_t off = 0;
+        auto add_region = [&](size_t bytes) { off = (off + bytes + 2047u) & ~size_t{2047u}; };
+        add_region(tiles_bytes);
+        add_region(scales_bytes);
+        if (!is_1x1) add_region(rows_bytes);
+        add_region(b_tiles_bytes);
+        add_region(b_scales_bytes);
+        add_region(b_bias_bytes);
+        add_region(b_tiles_bytes);
+        add_region(b_scales_bytes);
+        add_region(b_bias_bytes);
+        add_region(out_bytes);
+        add_region(out_bytes);
+        if (off <= 7u * 1024u * 1024u) {
+          max_col_tiles = mc;
+          break;
+        }
+      }
+      if (!max_col_tiles) continue;
+
+      QdqConvInfo info;
+      info.x_q_name = x_q_name;
+      info.w_init_name = w_init_name;
+      info.out_q_name = out_q_name;
+      info.x_shape = x_dims;
+      info.w_shape = w_shape;
+      info.w_scale = std::move(w_scale);
+      info.eff_bias = std::move(eff_bias);
+      info.Cout = static_cast<uint32_t>(Cout);
+      info.K = K;
+      info.x_scale = x_scale;
+      info.x_zp = static_cast<int>(x_zp);
+      info.y_scale = y_scale;
+      info.y_zp = static_cast<int>(y_zp);
+      info.max_col_tiles = max_col_tiles;
+      qdq_convs[conv] = std::move(info);
+
+      qdq_skip_nodes.insert(out_q);
+      if (graph.GetConsumerNodes(xdq->OutputDefs()[0]->Name()).size() == 1) {
+        qdq_skip_nodes.insert(xdq);
+      }
+      if (wdq->OutputDefs().size() == 1 &&
+          graph.GetConsumerNodes(wdq->OutputDefs()[0]->Name()).size() == 1) {
+        qdq_skip_nodes.insert(wdq);
+      }
+      if (bdq && bdq->OutputDefs().size() == 1 &&
+          graph.GetConsumerNodes(bdq->OutputDefs()[0]->Name()).size() == 1) {
+        qdq_skip_nodes.insert(bdq);
+      }
+    }
+  }
+
   // Fuse single-consumer QuantizeLinear -> DequantizeLinear pairs with identical
   // scalar scale/zero_point into one pass (avoids the intermediate uint8 buffer).
   std::unordered_map<const Node*, const Node*> q_fuse_dq;
@@ -720,6 +1062,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
           !dq->InputDefs()[0]->Exists() || dq->InputDefs()[0]->Name() != qout) {
         continue;
       }
+      if (qdq_skip_nodes.count(q) || qdq_skip_nodes.count(dq)) continue;
       const std::string qs = arg_name(q->InputDefs()[1]);
       const std::string ds = arg_name(dq->InputDefs()[1]);
       const std::string qz = q->InputDefs().size() > 2 ? arg_name(q->InputDefs()[2]) : "";
@@ -733,6 +1076,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
     const Node* node = graph.GetNode(idx);
     if (!node) continue;
     if (folded_bn_nodes.count(node)) continue;
+    if (qdq_skip_nodes.count(node)) continue;
     if (skip_fused_dq.count(node)) continue;
     const auto& op = node->OpType();
     const bool is_qdq = (op == "QuantizeLinear" || op == "DequantizeLinear");
@@ -789,6 +1133,108 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       }
       out_name = dqo->Name();
       out_orig = dq_orig;
+    }
+    auto qc_it = qdq_convs.find(node);
+    if (qc_it != qdq_convs.end()) {
+      const QdqConvInfo& info = qc_it->second;
+      out_name = info.out_q_name;
+      if (!EnsureTensor(*plan, graph, out_name)) return nullptr;
+      if (!EnsureTensor(*plan, graph, info.x_q_name)) return nullptr;
+      if (!EnsureTensor(*plan, graph, info.w_init_name)) return nullptr;
+      const std::vector<int64_t> scale_shape = {static_cast<int64_t>(info.Cout)};
+      const std::string scale_name =
+          AddFloatInitializer(*plan, node->Name() + "__qdq_wscale", info.w_scale, scale_shape);
+      const std::string bias_name =
+          AddFloatInitializer(*plan, node->Name() + "__qdq_effbias", info.eff_bias, scale_shape);
+      const uint32_t n_kt = (info.K + 31u) / 32u;
+      const uint32_t n_groups = (n_kt + 63u) / 64u;
+      const uint32_t n_rt64 = (info.Cout + 63u) / 64u;
+      const uint32_t mc_pad = n_rt64 * 64u;
+      const size_t tiles_bytes = static_cast<size_t>(n_rt64) * n_kt * 2048u;
+      const size_t scales_bytes = static_cast<size_t>(n_groups) * mc_pad * sizeof(float);
+      const size_t packed_bytes = tiles_bytes + scales_bytes;
+      std::string packed = node->Name() + "__qdq_wpack";
+      while (plan->tensors.count(packed)) packed += "_";
+      {
+        HtpTensorPlan pt;
+        pt.raw_bytes = packed_bytes;
+        pt.shape4 = {1, 1, 1, 1};
+        plan->tensors.emplace(packed, std::move(pt));
+      }
+
+      HtpNodePlan np;
+      np.op_type = "Conv_QDQ";
+      np.name = node->Name();
+      np.out_name = out_name;
+      openhex_htp_desc_t& d = np.desc;
+      std::memset(&d, 0, sizeof(d));
+      d.ndim = OPENHEX_HTP_MAX_DIMS;
+      d.op = OPENHEX_HTP_OP_QDQ_CONV;
+      SetDims(d.idims, Pad4(info.x_shape));
+      SetDims(d.kdims, Pad4(info.w_shape));
+      SetDims(d.odims, Pad4(out_orig));
+      d.attrs[0] = AttrInt(*node, "group", 1);
+      auto strides = AttrInts(*node, "strides", {1, 1});
+      auto dilations = AttrInts(*node, "dilations", {1, 1});
+      auto pads = AttrInts(*node, "pads", {0, 0, 0, 0});
+      if (strides.size() < 2 || dilations.size() < 2 || pads.size() != 4) return nullptr;
+      d.attrs[1] = strides[0];
+      d.attrs[2] = strides[1];
+      d.attrs[7] = dilations[0];
+      d.attrs[8] = dilations[1];
+      d.attrs[3] = pads[0];
+      d.attrs[4] = pads[1];
+      d.attrs[5] = pads[2];
+      d.attrs[6] = pads[3];
+      const std::string auto_pad = AttrString(*node, "auto_pad", "NOTSET");
+      if (auto_pad == "SAME_UPPER" || auto_pad == "SAME_LOWER") {
+        const int64_t H = info.x_shape[2], W = info.x_shape[3];
+        const int64_t KH = info.w_shape[2], KW = info.w_shape[3];
+        const int64_t OH = out_orig[2], OW = out_orig[3];
+        const int64_t total_h =
+            std::max<int64_t>(0, (OH - 1) * d.attrs[1] + (KH - 1) * d.attrs[7] + 1 - H);
+        const int64_t total_w =
+            std::max<int64_t>(0, (OW - 1) * d.attrs[2] + (KW - 1) * d.attrs[8] + 1 - W);
+        if (auto_pad == "SAME_UPPER") {
+          d.attrs[3] = total_h / 2;
+          d.attrs[5] = total_h - d.attrs[3];
+          d.attrs[4] = total_w / 2;
+          d.attrs[6] = total_w - d.attrs[4];
+        } else {
+          d.attrs[5] = total_h / 2;
+          d.attrs[3] = total_h - d.attrs[5];
+          d.attrs[6] = total_w / 2;
+          d.attrs[4] = total_w - d.attrs[6];
+        }
+      }
+      d.attrs[9] = info.max_col_tiles;
+      d.attrs[10] = info.x_zp;
+      d.attrs[11] = info.y_zp;
+      d.fattr[0] = info.x_scale;
+      d.fattr[1] = info.y_scale;
+      np.ptr_names[0] = info.x_q_name;
+      np.ptr_names[1] = packed;
+      np.ptr_names[2] = bias_name;
+      np.ptr_names[3] = out_name;
+
+      HtpPrepackPlan pp;
+      std::memset(&pp.desc, 0, sizeof(pp.desc));
+      pp.desc.op = OPENHEX_HTP_OP_QDQ_PACK_CONV_W;
+      pp.desc.ndim = OPENHEX_HTP_MAX_DIMS;
+      pp.desc.attrs[0] = info.Cout;
+      pp.desc.attrs[1] = info.K;
+      pp.ptr_names[0] = info.w_init_name;
+      pp.ptr_bytes[0] = static_cast<uint64_t>(info.Cout) * info.K;
+      pp.ptr_flags[0] = OPENHEX_HTP_PTR_WEIGHT;
+      pp.ptr_names[1] = packed;
+      pp.ptr_bytes[1] = packed_bytes;
+      pp.ptr_flags[1] = OPENHEX_HTP_PTR_OUT;
+      pp.ptr_names[2] = scale_name;
+      pp.ptr_bytes[2] = static_cast<uint64_t>(info.Cout) * sizeof(float);
+      pp.ptr_flags[2] = OPENHEX_HTP_PTR_WEIGHT;
+      plan->prepack_nodes.push_back(std::move(pp));
+      plan->nodes.push_back(std::move(np));
+      continue;
     }
     if (!EnsureTensor(*plan, graph, out_name)) return nullptr;
 
@@ -987,9 +1433,6 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
         if (!conv_bias) return nullptr;
       }
       bool hmx = false;
-      bool w8_conv = false;
-      size_t w8_bytes = 0;
-      const int conv_prec = ConvPrecisionEnv();
       int64_t Cout = 0, K = 0;
       if (!HmxDisabled() && !HmxConvDisabled() && !HmxConvSkipped(node->Name()) &&
           w->is_initializer && w->orig_shape.size() == 4 &&
@@ -1006,80 +1449,14 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
           base_ok = conv_bias->is_initializer && conv_bias->is_float &&
                     conv_bias->numel == static_cast<size_t>(Cout);
         }
-        if (base_ok && conv_prec >= 2) {
-          const int64_t n_kt = (K + 31) / 32;
-          const int64_t n_groups = (n_kt + 63) / 64;
-          const int64_t n_rt64 = (Cout + 63) / 64;
-          const int64_t mc_pad = n_rt64 * 64;
-          const size_t tiles_bytes = static_cast<size_t>(n_rt64) * n_kt * 2048;
-          const size_t scales_bytes = static_cast<size_t>(n_groups) * mc_pad * sizeof(float);
-          uint64_t vtcm = tiles_bytes + scales_bytes;
-          const bool is1x1 = (kh == 1 && kw == 1 && d.attrs[1] == 1 && d.attrs[2] == 1 &&
-                              d.attrs[3] == 0 && d.attrs[4] == 0);
-          const uint64_t ncol = is1x1 ? 2u : 1u;
-          vtcm += static_cast<uint64_t>(n_kt) * 32u * ncol * 32u * 4u;
-          vtcm += static_cast<uint64_t>(n_kt) * ncol * 1024u;
-          vtcm += static_cast<uint64_t>(ncol) * n_groups * (128u + 512u);
-          vtcm += static_cast<uint64_t>(n_groups) * n_rt64 * ncol * 4096u;
-          if (!is1x1) {
-            const int64_t W = in0->orig_shape[3];
-            const int64_t OW = d.odims[3];
-            const int64_t owpad = ((OW + 31) / 32) * 32;
-            int64_t need = 64 + W;
-            int64_t need2 = 64 + (owpad - 1) * d.attrs[2] - d.attrs[4] + (kw - 1) +
-                            (d.attrs[2] == 2 ? 64 : 32) + 1;
-            if (need2 > need) need = need2;
-            if (need < 0) need = 0;
-            const int64_t row_stride = (need + 31) & ~int64_t{31};
-            vtcm += static_cast<uint64_t>(cin * kh * row_stride) * sizeof(float);
-          }
-          bool want_w8 = true;
-          if (conv_prec == 4) {
-            const int64_t OH_ = d.odims[2];
-            const int64_t OW_ = d.odims[3];
-            const int64_t S_ = OH_ * OW_;
-            if (kh == 1 && kw == 1) {
-              want_w8 = (K >= 256) && (K >= 2 * Cout);
-            } else {
-              want_w8 = (K >= 1024) && (in0->orig_shape[1] >= 32) && (S_ <= 256);
-            }
-          }
-          if (vtcm <= 7u * 1024u * 1024u && want_w8) {
-            w8_conv = true;
-            w8_bytes = (conv_prec == 3 ? static_cast<size_t>(n_rt64) * n_kt * 1024u
-                                       : tiles_bytes) + scales_bytes;
-          }
-        }
-        if (base_ok && !w8_conv) {
+        if (base_ok) {
           hmx = true;
           size_t wt_bytes = static_cast<size_t>((Cout + 31) / 32) * ((K + 31) / 32) * 2048;
           size_t per_tile = static_cast<size_t>(((K + 31) / 32) + ((Cout + 31) / 32)) * 2048;
           if (wt_bytes + 2048 + per_tile > 7u * 1024u * 1024u) hmx = false;
         }
       }
-      if (w8_conv) {
-        const bool use_w4 = (conv_prec == 3);
-        d.op = use_w4 ? OPENHEX_HTP_OP_W4A8_CONV : OPENHEX_HTP_OP_W8A8_CONV;
-        std::string packed = add_packed(node->Name() + (use_w4 ? "__w4_conv_w" : "__w8_conv_w"), w8_bytes);
-        ptr(0, input_name(0));
-        ptr(1, packed);
-        if (bn_fold) ptr(2, bn_shift_name);
-        else if (conv_bias) ptr(2, input_name(2));
-        ptr(3, out_name);
-        HtpPrepackPlan pp;
-        std::memset(&pp.desc, 0, sizeof(pp.desc));
-        pp.desc.op = use_w4 ? OPENHEX_HTP_OP_W4A8_PACK_CONV_W : OPENHEX_HTP_OP_W8A8_PACK_CONV_W;
-        pp.desc.ndim = OPENHEX_HTP_MAX_DIMS;
-        pp.desc.attrs[0] = Cout;
-        pp.desc.attrs[1] = K;
-        pp.ptr_names[0] = input_name(1);
-        pp.ptr_bytes[0] = static_cast<uint64_t>(w->numel) * sizeof(float);
-        pp.ptr_flags[0] = OPENHEX_HTP_PTR_WEIGHT;
-        pp.ptr_names[1] = packed;
-        pp.ptr_bytes[1] = w8_bytes;
-        pp.ptr_flags[1] = OPENHEX_HTP_PTR_OUT;
-        plan->prepack_nodes.push_back(pp);
-      } else if (hmx) {
+      if (hmx) {
         d.op = OPENHEX_HTP_OP_CONV2D_HMX_F16;
         const size_t wt_bytes = static_cast<size_t>((Cout + 31) / 32) * ((K + 31) / 32) * 2048;
         std::string packed = add_packed(node->Name() + "__hmx_conv_a", wt_bytes);

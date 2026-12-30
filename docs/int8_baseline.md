@@ -5,6 +5,11 @@ ONNX Runtime execution of fixed official INT8/QDQ model files, using QNN on the 
 5 models as the baseline. Only the runtime is changed; model quantization parameters
 are no longer in scope for this phase.
 
+Quantization/model-preparation logic lives under `quant/` (`quant/model_prep/`, plus the
+archived dynamic W8A8/W4A8 core in `quant/htp/`). Runtime work in `htp/` focuses on
+executing the fixed model files (new fixed-scale INT8 QDQ conv path in
+`htp/hmx_qdq_core.*`, currently opt-in via `OPENHEX_QDQ_INT8=1`).
+
 ## Selected 5 INT8/QDQ models
 
 | # | Model | QDQ ONNX source | Input | QNN (QAIRT) status |
@@ -23,7 +28,7 @@ Why these 5:
   `Loop` (`No translation registered for op type onnx_loop.`). `efficientnet-lite4-11-qdq`
   is an official ONNX Model Zoo QDQ model that both QAIRT and OpenHex C can execute, so it
   replaces SSD in the INT8 baseline set.
-- MNIST has no official QDQ file; `scripts/eval/convert_qoperator_to_qdq.py` rewrites the
+- MNIST has no official QDQ file; `quant/model_prep/convert_qoperator_to_qdq.py` rewrites the
   official `mnist-12-int8.onnx` deterministically while preserving weights/scales/zero
   points. Per-axis bias `DequantizeLinear` now emits a zero_point vector matching the
   per-channel scale vector, which QAIRT requires (previously it raised
@@ -36,7 +41,7 @@ Why these 5:
 
 ```bash
 source scripts/env/openhex_env.sh
-python3 scripts/eval/prepare_qdq_models.py
+python3 quant/model_prep/prepare_qdq_models.py
 ./scripts/eval/convert_qnn_qdq_models.sh   # -> artifacts/qnn_models_qdq/*.dlc + status.json
 ```
 

@@ -358,3 +358,44 @@ DSP 内核几乎都依赖：
   W8A8 属于更低精度，不应与 QNN FP16 直接比精度；其 1% KPI 通过但默认保留 opt-in。
 - 下一步（若要 INT8 默认且快）：做真正的量化激活流水线（每层激活只量化一次/直接复用 int8 tile，
   理想情况配 NHWC 内部布局）+ 4 HVX 线程并行，而不是每 conv 重新量化 im2col。
+
+
+## M12（2026-12-30）：OpenHex C 支持官方 QDQ 量化模型（功能版）
+- **新增 DSP 算子**（`htp/main.c`、`htp/openhex_htp_common.h`）：
+  - `OPENHEX_HTP_OP_QUANTIZE_LINEAR=19` / `DEQUANTIZE_LINEAR=20`：HVX 128-lane 的
+    UINT8/INT8 per-tensor scale/zero_point 量化与反量化；尾部标量精确 IEEE 路径。
+  - `OPENHEX_HTP_OP_QDQ_F32=22`：单遍 fused Quantize+Dequantize（整数域减 zero_point），
+    用于单消费者 Q->DQ 对，避免中间 uint8 buffer。
+  - `OPENHEX_HTP_OP_TRANSPOSE_F32=21`：rank-4 任意 perm（EfficientNet-Lite4 输入 NHWC->NCHW）。
+- **Planner/EP**（`src/openhex_ep/htp/ort_htp_plan.cc`）：
+  - 支持 QuantizeLinear/DequantizeLinear/Transpose；Q/DQ 张量支持 UINT8/INT8/INT32 raw_bytes；
+  - 常量 DQ 折叠：INT8 权重/UINT8 偏置/INT32 bias 按 per-tensor 或 per-axis（Conv axis=0、
+    MatMul axis=1）折叠为 FLOAT initializer，保留官方 QDQ 权重/scale/zero_point；
+  - 自动把单消费者且 scale/zp 相同的 Q->DQ 对融合为 QDQ_F32（MobileNet 61/66、ResNet 70/74、
+    EfficientNet 114/119、SqueezeNet 31/39、MNIST 6/8）。
+- **模型准备**（`scripts/eval/convert_qoperator_to_qdq.py`、`prepare_qdq_models.py`）：
+  - MNIST 无官方 QDQ，按官方 `mnist-12-int8.onnx`（QOperator）确定性重写为等价 QDQ
+    （保留权重/scale/zp；官方 `mnist-12-int8` 与派生 QDQ 在 ONNX Zoo 测试输入上输出完全一致）；
+  - MobileNetV2/ResNet50 固定 batch=1；SqueezeNet/EfficientNet 原生 batch=1；统一 ORT basic
+    优化 + shape inference 生成 `artifacts/quant_models/*-static.onnx`。
+  - SSD 官方 QDQ 被 ONNX Loop 阻塞（QAIRT 亦拒绝 `onnx_loop`）；选用官方
+    `efficientnet-lite4-11-qdq.onnx` 作为替换（QAIRT converter 可转换，OpenHex C 可执行）。
+- **Runner**（`src/runner/`）：`openhex_bench` 新增 `--input-file`、`--input-count N`、
+  `--dump-all-outputs`，支持真实图片批量精度 sweep（一次 session 连续跑 N 个输入并输出全部预测）。
+- **真机结果（Xiaomi 13 / SM8550 / HTP v73，warmup 2/runs 10）**：
+  - MNIST QDQ p50 0.415 ms；MobileNetV2 QDQ 82.941 ms；SqueezeNet QDQ 22.408 ms；
+    ResNet50 QDQ 182.954 ms；EfficientNet-Lite4 QDQ 746.728 ms（当前为 float Conv + QDQ pass
+    功能路径，尚未做 fixed-scale INT8 HMX 融合；延迟高于默认 FP16）。
+  - 确定性输入下与 ORT CPU QDQ 对比：MobileNet cos 0.9863/argmax 一致；SqueezeNet cos
+    0.9999999；ResNet cos 0.9973（深层量化边界翻转导致随机输入 argmax 可不同）；
+    EfficientNet cos 0.99975/argmax 一致；MNIST 随机输入全 0、真实测试输入 max_abs=0。
+  - 真实 ImageNet 50 图子集（EliSchwartz/imagenet-sample-images，每 20 个 synset 取 1 张；
+    MobileNet/ResNet 用 ImageNet mean/std，SqueezeNet 用 BGR mean[104,117,123]，
+    EfficientNet 用 NHWC[-1,1]）：C top1 84/64/86/94% vs ORT QDQ 80/64/86/94%，
+    top1 一致率 96/98/96/100%，平均 cosine 0.9767/0.9974/0.9772/0.9997。
+  - QAIRT 对 MobileNet/SqueezeNet/ResNet/EfficientNet/ShuffleNet QDQ 均可转换但存在
+    `wrong signed offset 128/2147483648` 警告，MobileNet DLC 输出错误（max_abs 7.68e31/cos 0），
+    因此 QNN A/B INT8 基线暂不可用，需后续修复。
+- **下一步（M13）**：识别 QDQ Conv/MatMul 模式并直接调用 fixed-scale INT8/W8A8 HMX 内核，
+  激活在层间保持 uint8，避免 float Conv + 逐层 QDQ；之后再修复 QAIRT QDQ offset 问题、
+  对齐/超过 QNN INT8 延迟，并接入 AIMET PTQ/QAT。

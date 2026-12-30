@@ -10,6 +10,9 @@ struct Options {
   std::string model;
   std::string ep = "cpu";
   std::string input_shape;  // comma-separated, e.g. 1,3,224,224
+  std::string input_file;   // optional raw float32/uint8 binary input
+  int input_count = 1;      // number of consecutive inputs in --input-file
+  std::string dump_all_outputs;  // optional raw float32 output of every measured run
   int warmup = 20;
   int runs = 200;
   int intra_op_threads = 1;

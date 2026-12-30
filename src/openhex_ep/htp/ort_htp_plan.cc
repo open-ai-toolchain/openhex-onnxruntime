@@ -87,7 +87,7 @@ bool IsSupportedFloatOp(const std::string& op) {
       "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Dropout", "Identity",
       "Conv", "Add", "Sub", "Mul", "Div", "Relu", "Clip", "Sigmoid", "Tanh",
       "Softmax", "MaxPool", "AveragePool", "GlobalAveragePool", "MatMul", "Gemm",
-      "BatchNormalization", "Concat"};
+      "BatchNormalization", "Concat", "Transpose"};
   for (const char* s : kOps) {
     if (op == s) return true;
   }
@@ -187,6 +187,11 @@ bool LoadInitializer(const TensorProto& tp, int elem_type, HtpTensorPlan& t) {
     } else {
       return false;
     }
+  } else if (elem_type == ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
+             elem_type == ONNX_NAMESPACE::TensorProto_DataType_INT8 ||
+             elem_type == ONNX_NAMESPACE::TensorProto_DataType_INT32) {
+    const size_t eb = (elem_type == ONNX_NAMESPACE::TensorProto_DataType_INT32) ? 4u : 1u;
+    t.raw_bytes = t.numel * eb;
   } else {
     return false;
   }
@@ -212,6 +217,12 @@ HtpTensorPlan* EnsureTensor(HtpGraphPlan& plan, const GraphViewer& graph, const 
     if (t.orig_shape.empty()) t.numel = 1;
     t.is_float = (et == ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
     t.is_int64 = (et == ONNX_NAMESPACE::TensorProto_DataType_INT64);
+    if (et == ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
+        et == ONNX_NAMESPACE::TensorProto_DataType_INT8) {
+      t.raw_bytes = t.numel;
+    } else if (et == ONNX_NAMESPACE::TensorProto_DataType_INT32) {
+      t.raw_bytes = t.numel * 4u;
+    }
   }
   auto res = plan.tensors.emplace(name, std::move(t));
   return &res.first->second;
@@ -255,19 +266,188 @@ bool GetScalarFloatInitializer(HtpGraphPlan& plan, const GraphViewer& graph, con
   return true;
 }
 
+bool ReadTensorFloats(const TensorProto& tp, std::vector<float>& out) {
+  size_t n = 1;
+  for (int i = 0; i < tp.dims_size(); ++i) n *= static_cast<size_t>(tp.dims(i));
+  if (tp.dims_size() == 0) n = 1;
+  out.resize(n);
+  if (tp.raw_data().size() == n * sizeof(float)) {
+    std::memcpy(out.data(), tp.raw_data().data(), n * sizeof(float));
+    return true;
+  }
+  if (static_cast<size_t>(tp.float_data_size()) == n) {
+    for (size_t i = 0; i < n; ++i) out[i] = tp.float_data(static_cast<int>(i));
+    return true;
+  }
+  return false;
+}
+
+bool ReadTensorInts(const TensorProto& tp, std::vector<int64_t>& out) {
+  size_t n = 1;
+  for (int i = 0; i < tp.dims_size(); ++i) n *= static_cast<size_t>(tp.dims(i));
+  if (tp.dims_size() == 0) n = 1;
+  out.resize(n);
+  const int et = tp.data_type();
+  if (et == ONNX_NAMESPACE::TensorProto_DataType_INT32) {
+    if (tp.raw_data().size() == n * sizeof(int32_t)) {
+      const int32_t* p = reinterpret_cast<const int32_t*>(tp.raw_data().data());
+      for (size_t i = 0; i < n; ++i) out[i] = p[i];
+      return true;
+    }
+    if (static_cast<size_t>(tp.int32_data_size()) == n) {
+      for (size_t i = 0; i < n; ++i) out[i] = tp.int32_data(static_cast<int>(i));
+      return true;
+    }
+  } else if (et == ONNX_NAMESPACE::TensorProto_DataType_INT8 ||
+             et == ONNX_NAMESPACE::TensorProto_DataType_UINT8) {
+    if (tp.raw_data().size() == n) {
+      const uint8_t* p = reinterpret_cast<const uint8_t*>(tp.raw_data().data());
+      for (size_t i = 0; i < n; ++i) {
+        out[i] = (et == ONNX_NAMESPACE::TensorProto_DataType_INT8)
+                     ? static_cast<int64_t>(static_cast<int8_t>(p[i]))
+                     : static_cast<int64_t>(p[i]);
+      }
+      return true;
+    }
+    if (static_cast<size_t>(tp.int32_data_size()) == n) {
+      for (size_t i = 0; i < n; ++i) out[i] = tp.int32_data(static_cast<int>(i));
+      return true;
+    }
+  } else if (et == ONNX_NAMESPACE::TensorProto_DataType_INT64) {
+    if (tp.raw_data().size() == n * sizeof(int64_t)) {
+      std::memcpy(out.data(), tp.raw_data().data(), n * sizeof(int64_t));
+      return true;
+    }
+    if (static_cast<size_t>(tp.int64_data_size()) == n) {
+      for (size_t i = 0; i < n; ++i) out[i] = tp.int64_data(static_cast<int>(i));
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ReadScalarFloatGraph(const GraphViewer& graph, const std::string& name, float* out) {
+  const TensorProto* tp = graph.GetConstantInitializer(name, true);
+  if (!tp) return false;
+  std::vector<float> vals;
+  if (!ReadTensorFloats(*tp, vals) || vals.size() != 1) return false;
+  *out = vals[0];
+  return true;
+}
+
+bool ReadScalarIntGraph(const GraphViewer& graph, const std::string& name, int64_t* out,
+                        int* elem_type) {
+  const TensorProto* tp = graph.GetConstantInitializer(name, true);
+  if (!tp) return false;
+  std::vector<int64_t> vals;
+  if (!ReadTensorInts(*tp, vals) || vals.size() != 1) return false;
+  *out = vals[0];
+  if (elem_type) *elem_type = tp->data_type();
+  return true;
+}
+
+bool FoldDequantizeConstant(const GraphViewer& graph, const Node& node, const TensorProto& xinit,
+                            const std::vector<int64_t>& out_shape,
+                            HtpGraphPlan& plan, const std::string& out_name) {
+  std::vector<int64_t> qvals;
+  if (!ReadTensorInts(xinit, qvals)) return false;
+  const auto& ins = node.InputDefs();
+  if (ins.size() < 2 || !ins[1] || !ins[1]->Exists()) return false;
+  const TensorProto* st = graph.GetConstantInitializer(ins[1]->Name(), true);
+  if (!st) return false;
+  std::vector<float> scales;
+  if (!ReadTensorFloats(*st, scales) || scales.empty()) return false;
+  std::vector<int64_t> zps(1, 0);
+  if (ins.size() > 2 && ins[2] && ins[2]->Exists()) {
+    const TensorProto* zt = graph.GetConstantInitializer(ins[2]->Name(), true);
+    if (!zt || !ReadTensorInts(*zt, zps) || zps.empty()) return false;
+  }
+  size_t numel = 1;
+  for (int64_t d : out_shape) numel *= static_cast<size_t>(d);
+  if (out_shape.empty()) numel = 1;
+  if (qvals.size() != numel) return false;
+  std::vector<float> out(numel);
+  if (scales.size() == 1) {
+    const int64_t zp = zps[0];
+    const float sc = scales[0];
+    for (size_t i = 0; i < numel; ++i) out[i] = static_cast<float>(qvals[i] - zp) * sc;
+  } else {
+    int64_t rank = static_cast<int64_t>(out_shape.size());
+    int64_t axis = AttrInt(node, "axis", 1);
+    if (axis < 0) axis += rank;
+    if (axis < 0 || axis >= rank) return false;
+    const int64_t axis_dim = out_shape[static_cast<size_t>(axis)];
+    if (static_cast<int64_t>(scales.size()) != axis_dim) return false;
+    if (zps.size() != 1 && static_cast<int64_t>(zps.size()) != axis_dim) return false;
+    int64_t inner = 1;
+    for (int64_t d = axis + 1; d < rank; ++d) inner *= out_shape[static_cast<size_t>(d)];
+    const int64_t outer = static_cast<int64_t>(numel / (axis_dim * inner));
+    for (int64_t o = 0; o < outer; ++o) {
+      for (int64_t c = 0; c < axis_dim; ++c) {
+        const float sc = scales[static_cast<size_t>(c)];
+        const int64_t zp = (zps.size() == 1) ? zps[0] : zps[static_cast<size_t>(c)];
+        const size_t base = static_cast<size_t>((o * axis_dim + c) * inner);
+        for (int64_t i = 0; i < inner; ++i) {
+          out[base + static_cast<size_t>(i)] =
+              static_cast<float>(qvals[base + static_cast<size_t>(i)] - zp) * sc;
+        }
+      }
+    }
+  }
+  HtpTensorPlan ft;
+  ft.orig_shape = out_shape;
+  ft.shape4 = Pad4(out_shape);
+  ft.numel = numel;
+  ft.is_float = true;
+  ft.is_initializer = true;
+  ft.init_data.resize(numel * sizeof(float));
+  std::memcpy(ft.init_data.data(), out.data(), numel * sizeof(float));
+  plan.tensors[out_name] = std::move(ft);
+  return true;
+}
+
 }  // namespace
 
 bool IsOrtHtpNodeSupported(const Node& node) {
   const auto& op = node.OpType();
-  if (!IsSupportedFloatOp(op)) return false;
+  if (!IsSupportedFloatOp(op) && op != "QuantizeLinear" && op != "DequantizeLinear") return false;
   if (!node.Domain().empty() && node.Domain() != "ai.onnx") return false;
 
-  // Every supported kernel produces exactly one float output.
+  // Every supported kernel produces exactly one output.
   int real_outputs = 0;
   for (const auto* out : node.OutputDefs()) {
     if (out && out->Exists()) ++real_outputs;
   }
   if (real_outputs != 1 || node.OutputDefs().empty()) return false;
+  if (op == "QuantizeLinear" || op == "DequantizeLinear") {
+    const auto& ins = node.InputDefs();
+    if (ins.size() < 2 || !ins[0] || !ins[0]->Exists()) return false;
+    std::vector<int64_t> odims;
+    int oet = 0;
+    if (!GetShapeInfo(node.OutputDefs()[0], odims, oet) ||
+        odims.size() > OPENHEX_HTP_MAX_DIMS) {
+      return false;
+    }
+    if (op == "QuantizeLinear") {
+      if (!IsFloatRank(ins[0], 0, OPENHEX_HTP_MAX_DIMS)) return false;
+      if (oet != ONNX_NAMESPACE::TensorProto_DataType_UINT8 &&
+          oet != ONNX_NAMESPACE::TensorProto_DataType_INT8) {
+        return false;
+      }
+    } else {
+      const auto* tp = ins[0]->TypeAsProto();
+      if (!tp || !tp->has_tensor_type()) return false;
+      const int iet = tp->tensor_type().elem_type();
+      if (iet != ONNX_NAMESPACE::TensorProto_DataType_UINT8 &&
+          iet != ONNX_NAMESPACE::TensorProto_DataType_INT8 &&
+          iet != ONNX_NAMESPACE::TensorProto_DataType_INT32) {
+        return false;
+      }
+      if (oet != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) return false;
+      if (!IsFloatRank(node.OutputDefs()[0], 0, OPENHEX_HTP_MAX_DIMS)) return false;
+    }
+    return true;
+  }
   if (!IsFloatRank(node.OutputDefs()[0], 0, OPENHEX_HTP_MAX_DIMS)) return false;
 
   const auto& ins = node.InputDefs();
@@ -339,6 +519,20 @@ bool IsOrtHtpNodeSupported(const Node& node) {
     if (!IsFloatRank(in(0), 4, 4) || !IsFloatRank(in(1), 4, 4)) return false;
     int64_t axis = AttrInt(node, "axis", 0);
     return axis >= 0 && axis < 4;
+  }
+  if (op == "Transpose") {
+    if (ins.size() != 1 || !IsFloatRank(in(0), 4, 4) ||
+        !IsFloatRank(node.OutputDefs()[0], 4, 4)) {
+      return false;
+    }
+    auto perm = AttrInts(node, "perm", {});
+    if (perm.size() != 4) return false;
+    int mask = 0;
+    for (int64_t p : perm) {
+      if (p < 0 || p > 3) return false;
+      mask |= 1 << p;
+    }
+    return mask == 0xF;
   }
   return false;
 }
@@ -496,11 +690,53 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       folded_bn_nodes.insert(bn);
     }
   }
+  // Fuse single-consumer QuantizeLinear -> DequantizeLinear pairs with identical
+  // scalar scale/zero_point into one pass (avoids the intermediate uint8 buffer).
+  std::unordered_map<const Node*, const Node*> q_fuse_dq;
+  std::unordered_set<const Node*> skip_fused_dq;
+  {
+    std::unordered_set<std::string> graph_outs;
+    for (const NodeArg* a : graph.GetOutputs()) {
+      if (a && a->Exists()) graph_outs.insert(a->Name());
+    }
+    auto arg_name = [](const NodeArg* a) -> std::string {
+      return (a && a->Exists()) ? a->Name() : "";
+    };
+    for (auto idx : graph.GetNodesInTopologicalOrder()) {
+      const Node* q = graph.GetNode(idx);
+      if (!q || q->OpType() != "QuantizeLinear") continue;
+      if (q->InputDefs().size() < 2 || q->OutputDefs().size() != 1 ||
+          !q->OutputDefs()[0] || !q->OutputDefs()[0]->Exists()) {
+        continue;
+      }
+      const std::string qout = q->OutputDefs()[0]->Name();
+      if (graph_outs.count(qout)) continue;
+      const auto consumers = graph.GetConsumerNodes(qout);
+      if (consumers.size() != 1) continue;
+      const Node* dq = consumers.front();
+      if (!dq || dq->OpType() != "DequantizeLinear" || dq->OutputDefs().size() != 1 ||
+          !dq->OutputDefs()[0] || !dq->OutputDefs()[0]->Exists() ||
+          dq->InputDefs().size() < 2 || !dq->InputDefs()[0] ||
+          !dq->InputDefs()[0]->Exists() || dq->InputDefs()[0]->Name() != qout) {
+        continue;
+      }
+      const std::string qs = arg_name(q->InputDefs()[1]);
+      const std::string ds = arg_name(dq->InputDefs()[1]);
+      const std::string qz = q->InputDefs().size() > 2 ? arg_name(q->InputDefs()[2]) : "";
+      const std::string dz = dq->InputDefs().size() > 2 ? arg_name(dq->InputDefs()[2]) : "";
+      if (qs.empty() || qs != ds || qz != dz) continue;
+      q_fuse_dq[q] = dq;
+      skip_fused_dq.insert(dq);
+    }
+  }
   for (auto idx : graph.GetNodesInTopologicalOrder()) {
     const Node* node = graph.GetNode(idx);
     if (!node) continue;
     if (folded_bn_nodes.count(node)) continue;
-    if (!IsSupportedFloatOp(node->OpType())) {
+    if (skip_fused_dq.count(node)) continue;
+    const auto& op = node->OpType();
+    const bool is_qdq = (op == "QuantizeLinear" || op == "DequantizeLinear");
+    if (!IsSupportedFloatOp(op) && !is_qdq) {
       std::fprintf(stderr, "[openhex][htp] plan: unsupported node %s (%s)\n",
                    node->Name().c_str(), node->OpType().c_str());
       return nullptr;
@@ -508,12 +744,17 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
     if (node->OutputDefs().empty()) return nullptr;
     std::vector<int64_t> out_orig;
     int out_et = 0;
-    if (!GetShapeInfo(node->OutputDefs()[0], out_orig, out_et) ||
-        out_et != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
+    if (!GetShapeInfo(node->OutputDefs()[0], out_orig, out_et)) {
+      std::fprintf(stderr, "[openhex][htp] plan: non-static output for %s\n", node->Name().c_str());
+      return nullptr;
+    }
+    const bool q_out = (op == "QuantizeLinear" &&
+                        (out_et == ONNX_NAMESPACE::TensorProto_DataType_UINT8 ||
+                         out_et == ONNX_NAMESPACE::TensorProto_DataType_INT8));
+    if (out_et != ONNX_NAMESPACE::TensorProto_DataType_FLOAT && !q_out) {
       std::fprintf(stderr, "[openhex][htp] plan: non-float/static output for %s\n", node->Name().c_str());
       return nullptr;
     }
-    const auto& op = node->OpType();
     const auto& ins = node->InputDefs();
     const auto& outs = node->OutputDefs();
     auto input_name = [&](size_t i) -> std::string {
@@ -525,7 +766,30 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       if (n.empty()) return nullptr;
       return EnsureTensor(*plan, graph, n);
     };
+    const int q_out_et = out_et;
     std::string out_name = outs[0]->Name();
+    const Node* fused_dq = nullptr;
+    auto fqit = q_fuse_dq.find(node);
+    if (fqit != q_fuse_dq.end()) fused_dq = fqit->second;
+    if (op == "DequantizeLinear") {
+      const TensorProto* xinit = graph.GetConstantInitializer(input_name(0), true);
+      if (xinit) {
+        if (out_et != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) return nullptr;
+        if (!FoldDequantizeConstant(graph, *node, *xinit, out_orig, *plan, out_name)) return nullptr;
+        continue;
+      }
+    }
+    if (fused_dq) {
+      const NodeArg* dqo = fused_dq->OutputDefs()[0];
+      std::vector<int64_t> dq_orig;
+      int dq_et = 0;
+      if (!GetShapeInfo(dqo, dq_orig, dq_et) ||
+          dq_et != ONNX_NAMESPACE::TensorProto_DataType_FLOAT) {
+        return nullptr;
+      }
+      out_name = dqo->Name();
+      out_orig = dq_orig;
+    }
     if (!EnsureTensor(*plan, graph, out_name)) return nullptr;
 
     HtpNodePlan np;
@@ -577,7 +841,40 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       }
     }
 
-    if (op == "Reshape" || op == "Flatten" || op == "Squeeze" || op == "Unsqueeze" ||
+    if (op == "QuantizeLinear") {
+      float scale = 0.0f;
+      int64_t zp = 0;
+      int zpdtype = 0;
+      if (!ReadScalarFloatGraph(graph, input_name(1), &scale)) return nullptr;
+      if (ins.size() > 2 && ins[2] && ins[2]->Exists()) {
+        if (!ReadScalarIntGraph(graph, input_name(2), &zp, &zpdtype)) return nullptr;
+      }
+      d.op = fused_dq ? OPENHEX_HTP_OP_QDQ_F32 : OPENHEX_HTP_OP_QUANTIZE_LINEAR;
+      SetDims(d.idims, in0->shape4);
+      d.attrs[0] = (q_out_et == ONNX_NAMESPACE::TensorProto_DataType_INT8) ? 1 : 0;
+      d.attrs[1] = zp;
+      d.fattr[0] = scale;
+      ptr(0, input_name(0));
+      ptr(1, out_name);
+    } else if (op == "DequantizeLinear") {
+      float scale = 0.0f;
+      int64_t zp = 0;
+      int zpdtype = 0;
+      if (!ReadScalarFloatGraph(graph, input_name(1), &scale)) return nullptr;
+      if (ins.size() > 2 && ins[2] && ins[2]->Exists()) {
+        if (!ReadScalarIntGraph(graph, input_name(2), &zp, &zpdtype)) return nullptr;
+      }
+      int iet = 0;
+      std::vector<int64_t> idims;
+      if (!GetShapeInfo(ins[0], idims, iet)) return nullptr;
+      d.op = OPENHEX_HTP_OP_DEQUANTIZE_LINEAR;
+      SetDims(d.idims, in0->shape4);
+      d.attrs[0] = (iet == ONNX_NAMESPACE::TensorProto_DataType_INT8) ? 1 : 0;
+      d.attrs[1] = zp;
+      d.fattr[0] = scale;
+      ptr(0, input_name(0));
+      ptr(1, out_name);
+    } else if (op == "Reshape" || op == "Flatten" || op == "Squeeze" || op == "Unsqueeze" ||
         op == "Dropout" || op == "Identity") {
       if (!in0 || !in0->is_float) return nullptr;
       d.op = OPENHEX_HTP_OP_COPY_F32;
@@ -927,6 +1224,15 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       ptr(3, input_name(3));
       ptr(4, input_name(4));
       ptr(5, out_name);
+    } else if (op == "Transpose") {
+      if (!in0 || !in0->is_float) return nullptr;
+      d.op = OPENHEX_HTP_OP_TRANSPOSE_F32;
+      SetDims(d.idims, in0->shape4);
+      auto perm = AttrInts(*node, "perm", {});
+      if (perm.size() != 4) return nullptr;
+      for (int k = 0; k < 4; ++k) d.attrs[k] = perm[k];
+      ptr(0, input_name(0));
+      ptr(1, out_name);
     } else if (op == "Concat") {
       if (ins.size() != 2) return nullptr;
       HtpTensorPlan* in1 = ensure_input(1);

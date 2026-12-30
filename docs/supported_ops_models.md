@@ -38,3 +38,10 @@ Host planner (`src/openhex_ep/htp/ort_htp_plan.cc`, `htp_dynamic.cc`) supports s
 - HTP kernels are scalar/compiler-auto-vectorized FP32 reference kernels (no hand-tuned HVX/HMX intrinsics, no FP16/QDQ), so C latency is much slower than QNN HTP (see report caveats).
 - Dynamic-shape plans are built on first Run; shape-changing ops (Reshape/Transpose/Split/Resize) are left on CPU and split partitions.
 - No runtime preemption / multi-process NPU arbitration (design reserved only).
+
+
+## v0.2 M12: official QDQ quantized models (functional support)
+- Additional DSP ops: `QuantizeLinear` (UINT8/INT8, scalar per-tensor scale/zero-point), `DequantizeLinear` (same), fused single-pass `QDQ` for single-consumer Q->DQ pairs, rank-4 `Transpose` (NCHW<->NHWC permutation).
+- Planner: supports QDQ NodeUnits; folds constant `DequantizeLinear` weights/biases (INT8/UINT8/INT32 -> FLOAT) with per-tensor or per-axis scales (Conv axis 0, MatMul axis 1); tracks raw byte sizes for quantized intermediate tensors; converts dynamic batch dims to static batch=1 in prepared artifacts.
+- Models covered: official `mobilenetv2-12-qdq`, `squeezenet1.0-13-qdq`, `resnet50-v1-12-qdq`, `efficientnet-lite4-11-qdq` (SSD QDQ replacement), plus deterministically derived `mnist-12-qdq` from official `mnist-12-int8` QOperator. ShuffleNet-v2 QDQ is not yet covered (`Split`, `Transpose` channel shuffle, 2+ input `Concat`).
+- Current execution is functional only: float Conv on dequantized weights with QDQ passes; fixed-scale INT8 HMX Conv/MatMul fusion is next. See `docs/qdq_support.md`.

@@ -42,7 +42,22 @@ All 5 models match the CPU golden argmax. FP16 rounding dominates; cosine >= 0.9
 - **Epilogue fusion**: Clip/Relu fused into Conv/depthwise/Gemm/BN/binary producers; BatchNorm folded into producer epilogues with host-precomputed per-channel scale/shift (single-output redirect or dual-output residual Add writing both raw skip and BN+Relu output), plus vectorized boundary handling for unpack partial stores.
 - **Chain execution**: full optimized graph runs in one HTP partition via one batched `OPENHEX_HTP_OP_EXEC_CHAIN=200` FastRPC call (SSD uses 4 partitions over the supported subgraph).
 - **Opt-in quantized paths**: W8A8/W4A8 conv paths via `OPENHEX_HTP_CONV_PRECISION=w8a8|w4a8` (default remains FP16 HMX). W8A8 device cosine MobileNetV2 0.99673 / SqueezeNet 0.99976; W4A8 fails accuracy (0.599 / 0.833) and stays experimental. PTQ/QAT accuracy work is future work.
+- **Official QDQ INT8 model support (M12)**: OpenHex C executes the official ONNX Model Zoo QDQ models (INT8 weights + UINT8 activations) with HVX `QuantizeLinear`/`DequantizeLinear`/fused `QDQ` kernels, constant per-tensor/per-axis weight+bias dequantization folding, QDQ pair fusion, and rank-4 `Transpose` (needed by EfficientNet-Lite4). Official `ssd_mobilenet_v1_13-qdq.onnx` is blocked by ONNX `Loop`; `efficientnet-lite4-11-qdq.onnx` is the replacement QDQ model. MNIST has no official QDQ file, so `scripts/eval/convert_qoperator_to_qdq.py` deterministically rewrites the official `mnist-12-int8.onnx` QOperator model while preserving its weights/scales/zero-points. This is functional support first (float Conv on dequantized weights + QDQ passes); fused INT8 HMX Conv is the next optimization step. Details, reproduction commands, and limitations: [`docs/qdq_support.md`](docs/qdq_support.md).
 - **Architecture reference**: Hexagon-MLIR snapshot inspected for ideas only (see `docs/hexagon_mlir_spike.md`); milestone notes in `htp/llama/PORT_NOTES.md`.
+
+### Official QDQ INT8 models (C, functional path, SM8550)
+
+Device p50 (warmup 2 / runs 10) and real-image validation on a 50-image ImageNet sample (one real image per every 20th synset; preprocessing per Model Zoo READMEs):
+
+| QDQ model | C p50 (ms) | Det. cosine vs ORT QDQ | ORT QDQ top1 | C top1 | ORT/C top1 agreement |
+|---|---:|---:|---:|---:|---:|
+| mnist-12-qdq (derived) | 0.415 | exact on real test input | n/a | n/a | exact (argmax 5) |
+| mobilenetv2-12-qdq | 82.941 | 0.9863 (argmax match) | 80% (40/50) | 84% (42/50) | 96% |
+| squeezenet1.0-13-qdq | 22.408 | 0.9999999 | 64% (32/50) | 64% (32/50) | 98% |
+| resnet50-v1-12-qdq | 182.954 | 0.9973 | 86% (43/50) | 86% (43/50) | 96% |
+| efficientnet-lite4-11-qdq (SSD replacement) | 746.728 | 0.99975 | 94% (47/50) | 94% (47/50) | 100% |
+
+The QDQ path is currently slower than the default FP16 C path and far from QNN parity; optimizing it with fixed-scale INT8 HMX Conv/MatMul and a quantized-activation pipeline is the next milestone. QNN A/B INT8 comparisons are pending because QAIRT's QDQ conversion currently emits signed-offset warnings and invalid outputs.
 
 ## v0.2 Device Results (details)
 
@@ -151,7 +166,7 @@ python3 scripts/eval/generate_device_report_v02.py
 
 ## Design Boundary
 
-- **Not implemented yet**: concurrent `llama.cpp + OpenHex` on same NPU with priority/preemption runtime; PTQ/QAT quantized accuracy pipeline; mAP evaluation for SSD.
+- **Not implemented yet**: concurrent `llama.cpp + OpenHex` on same NPU with priority/preemption runtime; optimized fixed-scale INT8 HMX Conv/MatMul QDQ fusion and PTQ/QAT quantized accuracy pipeline; mAP evaluation for SSD.
 - **Reserved in design**: priority/perf profile/arbiter hooks and slice points (see `docs/architecture.md`).
 
 ## License

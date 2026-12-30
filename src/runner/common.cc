@@ -17,6 +17,9 @@ Options ParseArgs(int argc, char** argv) {
     if (a == "--model") opt.model = next();
     else if (a == "--ep") opt.ep = next();
     else if (a == "--input-shape") opt.input_shape = next();
+    else if (a == "--input-file") opt.input_file = next();
+    else if (a == "--input-count") opt.input_count = std::stoi(next());
+    else if (a == "--dump-all-outputs") opt.dump_all_outputs = next();
     else if (a == "--warmup") opt.warmup = std::stoi(next());
     else if (a == "--runs") opt.runs = std::stoi(next());
     else if (a == "--threads") opt.intra_op_threads = std::stoi(next());
@@ -25,6 +28,7 @@ Options ParseArgs(int argc, char** argv) {
     else if (a == "--help" || a == "-h") {
       std::printf(
           "Usage: %s --model <file.onnx> [--ep cpu|qnn|openhex] [--input-shape 1,3,224,224] "
+          "[--input-file raw.bin] [--input-count N] [--dump-all-outputs all.bin] "
           "[--warmup 20] [--runs 200] [--threads 1] [--output-json out.json]\n", argv[0]);
       std::exit(0);
     } else {
@@ -33,6 +37,7 @@ Options ParseArgs(int argc, char** argv) {
   }
   if (opt.model.empty()) throw std::runtime_error("--model is required");
   if (opt.warmup < 0 || opt.runs <= 0) throw std::runtime_error("invalid warmup/runs");
+  if (opt.input_count <= 0) throw std::runtime_error("invalid input_count");
   return opt;
 }
 

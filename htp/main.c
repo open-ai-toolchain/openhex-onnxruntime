@@ -1790,6 +1790,163 @@ static int op_conv2d_w8a8(const openhex_htp_desc_t *d, int w4) {
   return AEE_SUCCESS;
 }
 
+static void op_transpose_f32(const openhex_htp_desc_t *d) {
+  const int64_t *od = d->odims;
+  const int64_t *id = d->idims;
+  const float *in = fptr(d->ptr[0]);
+  float *out = fptr_mut(d->ptr[1]);
+  int perm[4];
+  for (int k = 0; k < 4; ++k) perm[k] = (int) d->attrs[k];
+  int valid = 1;
+  for (int k = 0; k < 4; ++k) {
+    if (perm[k] < 0 || perm[k] > 3) valid = 0;
+  }
+  if (!valid) return;
+  const int64_t in_s[4] = {id[1] * id[2] * id[3], id[2] * id[3], id[3], 1};
+  int64_t oc[4];
+  int64_t idx = 0;
+  for (oc[0] = 0; oc[0] < od[0]; ++oc[0]) {
+    for (oc[1] = 0; oc[1] < od[1]; ++oc[1]) {
+      for (oc[2] = 0; oc[2] < od[2]; ++oc[2]) {
+        for (oc[3] = 0; oc[3] < od[3]; ++oc[3], ++idx) {
+          int64_t ic[4];
+          for (int k = 0; k < 4; ++k) ic[perm[k]] = oc[k];
+          const int64_t ii = ic[0] * in_s[0] + ic[1] * in_s[1] + ic[2] * in_s[2] + ic[3];
+          out[idx] = in[ii];
+        }
+      }
+    }
+  }
+  asm volatile("syncht" ::: "memory");
+}
+
+static void op_quantize_linear(const openhex_htp_desc_t *d) {
+  const int64_t n = prod4(d->odims);
+  const float *in = fptr(d->ptr[0]);
+  uint8_t *out = (uint8_t *) (uintptr_t) d->ptr[1];
+  const int dtype = (int) d->attrs[0];
+  const int zp = (int) d->attrs[1];
+  const float scale = d->fattr[0];
+  const float inv = (scale != 0.0f) ? (1.0f / scale) : 0.0f;
+  const HVX_Vector vinv = hvx_vec_splat_f32(inv);
+  const HVX_Vector vzp = hvx_vec_splat_f32((float) zp);
+  const HVX_Vector vhalf = hvx_vec_splat_f32(0.5f);
+  const HVX_Vector vlo = hvx_vec_splat_f32(dtype ? -128.0f : 0.0f);
+  const HVX_Vector vhi = hvx_vec_splat_f32(dtype ? 127.0f : 255.0f);
+  int64_t i = 0;
+  for (; i + 128 <= n; i += 128) {
+    HVX_Vector w[4];
+    for (int u = 0; u < 4; ++u) {
+      HVX_Vector q = hvx_vec_mul_f32_f32(hvx_vmem(in + i + u * 32), vinv);
+      q = hvx_vec_add_f32_f32(q, vzp);
+      q = Q6_Vsf_vmax_VsfVsf(vlo, Q6_Vsf_vmin_VsfVsf(vhi, q));
+      q = hvx_vec_add_f32_f32(q, vhalf);
+      w[u] = Q6_Vw_equals_Vsf(q);
+    }
+    HVX_Vector vh01 = Q6_Vh_vpacke_VwVw(w[1], w[0]);
+    HVX_Vector vh23 = Q6_Vh_vpacke_VwVw(w[3], w[2]);
+    hvx_vmem(out + i) = Q6_Vb_vpacke_VhVh(vh23, vh01);
+  }
+  for (; i < n; ++i) {
+    float q = in[i] * inv + (float) zp;
+    if (q < (dtype ? -128.0f : 0.0f)) q = dtype ? -128.0f : 0.0f;
+    if (q > (dtype ? 127.0f : 255.0f)) q = dtype ? 127.0f : 255.0f;
+    int v = (int) nearbyintf(q);
+    if (dtype) {
+      if (v < -128) v = -128;
+      if (v > 127) v = 127;
+      out[i] = (uint8_t) (int8_t) v;
+    } else {
+      if (v < 0) v = 0;
+      if (v > 255) v = 255;
+      out[i] = (uint8_t) v;
+    }
+  }
+  asm volatile("syncht" ::: "memory");
+}
+
+static void op_qdq_f32(const openhex_htp_desc_t *d) {
+  // Fused QuantizeLinear + DequantizeLinear (same scalar scale/zero_point).
+  const int64_t n = prod4(d->odims);
+  const float *in = fptr(d->ptr[0]);
+  float *out = fptr_mut(d->ptr[1]);
+  const int dtype = (int) d->attrs[0];
+  const int zp = (int) d->attrs[1];
+  const float scale = d->fattr[0];
+  const float inv = (scale != 0.0f) ? (1.0f / scale) : 0.0f;
+  const HVX_Vector vinv = hvx_vec_splat_f32(inv);
+  const HVX_Vector vzpf = hvx_vec_splat_f32((float) zp);
+  const HVX_Vector vhalf = hvx_vec_splat_f32(0.5f);
+  const HVX_Vector vlo = hvx_vec_splat_f32(dtype ? -128.0f : 0.0f);
+  const HVX_Vector vhi = hvx_vec_splat_f32(dtype ? 127.0f : 255.0f);
+  const HVX_Vector vzpi = Q6_V_vsplat_R(zp);
+  const HVX_Vector vscale = hvx_vec_splat_f32(scale);
+  int64_t i = 0;
+  for (; i + 128 <= n; i += 128) {
+    HVX_Vector w[4];
+    for (int u = 0; u < 4; ++u) {
+      HVX_Vector q = hvx_vec_mul_f32_f32(hvx_vmem(in + i + u * 32), vinv);
+      q = hvx_vec_add_f32_f32(q, vzpf);
+      q = Q6_Vsf_vmax_VsfVsf(vlo, Q6_Vsf_vmin_VsfVsf(vhi, q));
+      q = hvx_vec_add_f32_f32(q, vhalf);
+      w[u] = Q6_Vw_equals_Vsf(q);
+      w[u] = Q6_Vw_vsub_VwVw(w[u], vzpi);
+      HVX_Vector f = Q6_Vsf_equals_Vw(w[u]);
+      f = hvx_vec_mul_f32_f32(f, vscale);
+      hvx_vmem(out + i + u * 32) = f;
+    }
+  }
+  for (; i < n; ++i) {
+    float q = in[i] * inv + (float) zp;
+    if (q < (dtype ? -128.0f : 0.0f)) q = dtype ? -128.0f : 0.0f;
+    if (q > (dtype ? 127.0f : 255.0f)) q = dtype ? 127.0f : 255.0f;
+    int v = (int) nearbyintf(q);
+    if (dtype) {
+      if (v < -128) v = -128;
+      if (v > 127) v = 127;
+    } else {
+      if (v < 0) v = 0;
+      if (v > 255) v = 255;
+    }
+    out[i] = (float) (v - zp) * scale;
+  }
+  asm volatile("syncht" ::: "memory");
+}
+
+static void op_dequantize_linear(const openhex_htp_desc_t *d) {
+  const int64_t n = prod4(d->odims);
+  const uint8_t *in = (const uint8_t *) (uintptr_t) d->ptr[0];
+  float *out = fptr_mut(d->ptr[1]);
+  const int dtype = (int) d->attrs[0];
+  const int zp = (int) d->attrs[1];
+  const float scale = d->fattr[0];
+  const HVX_Vector vscale = hvx_vec_splat_f32(scale);
+  const HVX_Vector vzp = hvx_vec_splat_f32((float) zp);
+  int64_t i = 0;
+  for (; i + 128 <= n; i += 128) {
+    const HVX_Vector raw = hvx_vmemu(in + i);
+    const HVX_VectorPair p16 = dtype ? Q6_Wh_vunpack_Vb(raw)
+                                     : Q6_Wuh_vunpack_Vub(raw);
+    const HVX_Vector h0 = Q6_V_lo_W(p16);
+    const HVX_Vector h1 = Q6_V_hi_W(p16);
+    const HVX_VectorPair p32_0 = Q6_Ww_vunpack_Vh(h0);
+    const HVX_VectorPair p32_1 = Q6_Ww_vunpack_Vh(h1);
+    const HVX_Vector w[4] = {Q6_V_lo_W(p32_0), Q6_V_hi_W(p32_0),
+                             Q6_V_lo_W(p32_1), Q6_V_hi_W(p32_1)};
+    for (int u = 0; u < 4; ++u) {
+      HVX_Vector f = Q6_Vsf_equals_Vw(w[u]);
+      f = hvx_vec_sub_f32_f32(f, vzp);
+      f = hvx_vec_mul_f32_f32(f, vscale);
+      hvx_vmem(out + i + u * 32) = f;
+    }
+  }
+  for (; i < n; ++i) {
+    const int v = dtype ? (int) (int8_t) in[i] : (int) in[i];
+    out[i] = (float) (v - zp) * scale;
+  }
+  asm volatile("syncht" ::: "memory");
+}
+
 static int openhex_run_op_impl(const openhex_htp_desc_t *d) {
   switch (d->op) {
     case OPENHEX_HTP_OP_NOP: break;
@@ -1811,6 +1968,10 @@ static int openhex_run_op_impl(const openhex_htp_desc_t *d) {
     case OPENHEX_HTP_OP_GEMM_F32: op_matmul(d, 1); break;
     case OPENHEX_HTP_OP_BATCHNORM_F32: op_batchnorm(d); break;
     case OPENHEX_HTP_OP_CONCAT_F32: op_concat(d); break;
+    case OPENHEX_HTP_OP_QUANTIZE_LINEAR: op_quantize_linear(d); break;
+    case OPENHEX_HTP_OP_DEQUANTIZE_LINEAR: op_dequantize_linear(d); break;
+    case OPENHEX_HTP_OP_TRANSPOSE_F32: op_transpose_f32(d); break;
+    case OPENHEX_HTP_OP_QDQ_F32: op_qdq_f32(d); break;
     case OPENHEX_HTP_OP_HMX_PACK_W_F16: {
       // ptr[0]=fp32 weight [N][K] (DDR), ptr[1]=fp16 tiles out (DDR); attrs[0]=N, attrs[1]=K
       const uint32_t N = (uint32_t) d->attrs[0];

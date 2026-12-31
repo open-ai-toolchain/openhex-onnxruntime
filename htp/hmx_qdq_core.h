@@ -83,10 +83,18 @@ void openhex_qdq_build_scales_bias(float *scales, uint8_t *bias_banks,
 void openhex_qdq_build_dyn_bias(float *bias_dyn, const float *bias_base,
                                 const float *coef, uint32_t n_floats,
                                 float delta);
+void openhex_qdq_prep_decode_fixed(const float *scales, const float *bias,
+                                   uint32_t n_col_tiles, uint32_t n_groups);
+
 
 void openhex_qdq_pack_act_1x1_a(uint8_t *act_tiles, const uint8_t *x,
                                 uint32_t Cin, uint32_t S, uint32_t row_base,
                                 uint32_t n_rt, uint32_t n_kt);
+// Pack n_blocks consecutive 64-position x 32-channel tiles from channel-major
+// data x[32][stride] at positions [b*64, b*64+64) into pos-major tiles
+// [n_blocks][64][32].  Serial helper for per-channel-block depthwise packing.
+void openhex_qdq_pack_act_32x64_blocks(uint8_t *tiles, const uint8_t *x,
+                                       uint32_t stride, uint32_t n_blocks);
 
 void openhex_qdq_act_scatter_sync(const uint8_t *act_base);
 
@@ -100,6 +108,18 @@ void openhex_qdq_pack_segment_a(uint8_t *tiles_rt, const uint8_t *base,
                                 const uint32_t *tap_off, uint32_t K,
                                 uint32_t sw, uint32_t row_off, uint32_t len,
                                 uint8_t pad);
+
+void openhex_qdq_pack_segment_a_range(uint8_t *tiles_rt, const uint8_t *base,
+                                      const uint32_t *tap_off, uint32_t K,
+                                      uint32_t sw, uint32_t row_off, uint32_t len,
+                                      uint8_t pad, uint32_t kt0, uint32_t kt1);
+
+void openhex_qdq_decode_out_u8_direct_padded(
+        uint8_t *out, uint32_t S_compact, const uint8_t *out_tiles,
+        uint32_t n_rt, uint32_t n_col_tiles, const float *wt_scales,
+        uint32_t n_groups, const float *bias_scaled, uint8_t *v_trans,
+        uint32_t Cout, uint32_t K, uint32_t row_base, uint32_t S_pad,
+        uint32_t PR, uint32_t OW);
 
 void openhex_qdq_decode_out_u8_direct(uint8_t *out, uint32_t S,
                                       const uint8_t *out_tiles,

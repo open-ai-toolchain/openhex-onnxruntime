@@ -101,7 +101,7 @@ void HtpSession::Close() {
 
 bool HtpSession::AllocArena(size_t size) {
   if (!open_ || size == 0) return false;
-  void* host = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, 0 /* uncached */, static_cast<int>(size));
+  void* host = rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, static_cast<int>(size));
   if (!host) {
     std::fprintf(stderr, "[openhex][htp] rpcmem_alloc(%zu) failed\n", size);
     return false;

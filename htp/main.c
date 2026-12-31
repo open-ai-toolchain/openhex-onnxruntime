@@ -2362,35 +2362,80 @@ static inline void qdq_copy_rows_compact(uint8_t *dst, uint32_t dst_stride,
                                           const uint8_t *src, uint32_t src_stride,
                                           uint32_t rows, uint32_t W, uint8_t pad) {
   if (W == 0u || rows == 0u) return;
-  if (W >= 128u) {
-    for (uint32_t r = 0; r < rows; ++r)
-      qdq_copy_row_compact(dst + (size_t) r * dst_stride,
-                           src + (size_t) r * src_stride, W, pad);
-    return;
-  }
   const HVX_Vector vpad = Q6_Vb_vsplat_R(pad);
   const HVX_Vector idxv = *(const HVX_Vector *) g_qdq_idx128;
-  const HVX_VectorPred q = Q6_Q_vcmp_gt_VubVub(Q6_Vb_vsplat_R((int32_t) W), idxv);
-  uint32_t r = 0;
-  for (; r + 4u <= rows; r += 4u) {
-    const HVX_Vector a0 = hvx_vmemu(src + (size_t) (r + 0u) * src_stride);
-    const HVX_Vector a1 = hvx_vmemu(src + (size_t) (r + 1u) * src_stride);
-    const HVX_Vector a2 = hvx_vmemu(src + (size_t) (r + 2u) * src_stride);
-    const HVX_Vector a3 = hvx_vmemu(src + (size_t) (r + 3u) * src_stride);
-    const HVX_Vector b0 = Q6_V_vmux_QVV(q, a0, vpad);
-    const HVX_Vector b1 = Q6_V_vmux_QVV(q, a1, vpad);
-    const HVX_Vector b2 = Q6_V_vmux_QVV(q, a2, vpad);
-    const HVX_Vector b3 = Q6_V_vmux_QVV(q, a3, vpad);
-    hvx_vec_store_u(dst + (size_t) (r + 0u) * dst_stride, W, b0);
-    hvx_vec_store_u(dst + (size_t) (r + 1u) * dst_stride, W, b1);
-    hvx_vec_store_u(dst + (size_t) (r + 2u) * dst_stride, W, b2);
-    hvx_vec_store_u(dst + (size_t) (r + 3u) * dst_stride, W, b3);
+  if (W < 128u) {
+    const HVX_VectorPred q = Q6_Q_vcmp_gt_VubVub(Q6_Vb_vsplat_R((int32_t) W), idxv);
+    uint32_t r = 0;
+    for (; r + 4u < rows; r += 4u) {
+      const HVX_Vector a0 = hvx_vmemu(src + (size_t) (r + 0u) * src_stride);
+      const HVX_Vector a1 = hvx_vmemu(src + (size_t) (r + 1u) * src_stride);
+      const HVX_Vector a2 = hvx_vmemu(src + (size_t) (r + 2u) * src_stride);
+      const HVX_Vector a3 = hvx_vmemu(src + (size_t) (r + 3u) * src_stride);
+      const HVX_Vector b0 = Q6_V_vmux_QVV(q, a0, vpad);
+      const HVX_Vector b1 = Q6_V_vmux_QVV(q, a1, vpad);
+      const HVX_Vector b2 = Q6_V_vmux_QVV(q, a2, vpad);
+      const HVX_Vector b3 = Q6_V_vmux_QVV(q, a3, vpad);
+      hvx_vmemu(dst + (size_t) (r + 0u) * dst_stride) = b0;
+      hvx_vmemu(dst + (size_t) (r + 1u) * dst_stride) = b1;
+      hvx_vmemu(dst + (size_t) (r + 2u) * dst_stride) = b2;
+      hvx_vmemu(dst + (size_t) (r + 3u) * dst_stride) = b3;
+    }
+    for (; r + 1u < rows; ++r) {
+      const HVX_Vector a = hvx_vmemu(src + (size_t) r * src_stride);
+      hvx_vmemu(dst + (size_t) r * dst_stride) = Q6_V_vmux_QVV(q, a, vpad);
+    }
+    {
+      const HVX_Vector a = hvx_vmemu(src + (size_t) r * src_stride);
+      const HVX_Vector b = Q6_V_vmux_QVV(q, a, vpad);
+      hvx_vec_store_u(dst + (size_t) r * dst_stride, W, b);
+    }
+    return;
   }
-  for (; r < rows; ++r) {
-    const HVX_Vector a = hvx_vmemu(src + (size_t) r * src_stride);
-    const HVX_Vector b = Q6_V_vmux_QVV(q, a, vpad);
-    hvx_vec_store_u(dst + (size_t) r * dst_stride, W, b);
+  const bool compact_out = (dst_stride == W);
+  for (uint32_t r = 0; r < rows; ++r) {
+    const uint8_t *sr = src + (size_t) r * src_stride;
+    uint8_t *dr = dst + (size_t) r * dst_stride;
+    uint32_t i = 0;
+    for (; i + 128u <= W; i += 128u) {
+      hvx_vmemu(dr + i) = hvx_vmemu(sr + i);
+    }
+    if (i < W) {
+      const uint32_t rem = W - i;
+      HVX_Vector raw = hvx_vmemu(sr + i);
+      if (r + 1u < rows && compact_out) {
+        hvx_vmemu(dr + i) = raw;
+      } else {
+        if (!compact_out) {
+          const HVX_VectorPred q = Q6_Q_vcmp_gt_VubVub(Q6_Vb_vsplat_R((int32_t) rem), idxv);
+          raw = Q6_V_vmux_QVV(q, raw, vpad);
+        }
+        if (r + 1u < rows) hvx_vmemu(dr + i) = raw;
+        else hvx_vec_store_u(dr + i, rem, raw);
+      }
+    }
   }
+}
+
+// Compact rows from a padded-stride source into contiguous rows through a
+// scratch buffer. Forward full-vector stores into the scratch are overwritten
+// by the following row, avoiding per-row masked stores.
+static inline void qdq_copy_rows_compact_tmp(uint8_t *dst, const uint8_t *src,
+                                             uint32_t src_stride, uint32_t rows,
+                                             uint32_t W, uint8_t *tmp) {
+  if (W == 0u || rows == 0u) return;
+  if (W >= 128u) {
+    qdq_copy_rows_compact(dst, W, src, src_stride, rows, W, 0);
+    return;
+  }
+  for (uint32_t r = 0; r < rows; ++r) {
+    hvx_vmemu(tmp + (size_t) r * W) =
+        hvx_vmemu(src + (size_t) r * src_stride);
+  }
+  const size_t n = (size_t) rows * W;
+  size_t i = 0;
+  for (; i + 128u <= n; i += 128u) hvx_vmemu(dst + i) = hvx_vmemu(tmp + i);
+  if (i < n) hvx_vec_store_u(dst + i, (uint32_t) (n - i), hvx_vmemu(tmp + i));
 }
 
 static inline void qdq_copy_small_u8(uint8_t *dst, const uint8_t *src, uint32_t n) {
@@ -2482,7 +2527,7 @@ static __attribute__((noinline)) void NAME(                                     
     uint32_t H, uint32_t W, uint32_t OH, uint32_t OW, uint32_t PR, uint32_t pt,     \
     uint32_t pl, uint8_t pad, uint32_t total_pos, const uint16_t *loff,             \
     float scale_c, float bias_c, uint8_t *v_in_buf, uint8_t *v_outp_buf,            \
-    const QdqDwChanMeta *mc) {                                                      \
+    const QdqDwChanMeta *mc, uint8_t *v_tmp) {                                      \
   const uint8_t *gb = mc->gb;                                                       \
   const int ng = (int) mc->ng;                                                      \
   const int dw_fast = (int) mc->fast;                                               \
@@ -2688,7 +2733,7 @@ static __attribute__((noinline)) void NAME(                                     
     }                                                                               \
     QDQ_DW_DECODE_STORE(it4, v_outp + base);                                        \
   }                                                                                 \
-  qdq_copy_rows_compact(out_c, OW, v_outp, PR, OH, OW, 0);                          \
+  qdq_copy_rows_compact_tmp(out_c, v_outp, PR, OH, OW, v_tmp);                      \
 }
 
 DEFINE_QDQ_DW_LINEAR(qdq_dw_linear_s1, 1u)
@@ -2704,6 +2749,7 @@ typedef struct {
   uint32_t C, K, H, W, OH, OW, S, PR, pt, pl, total_pos, s;
   uint8_t pad;
   size_t in_cap;
+  size_t out_cap_al;
   const QdqDwChanMeta *meta;
 } QdqDwCallArgs;
 
@@ -2730,11 +2776,13 @@ static void qdq_dw_worker(unsigned int nth, unsigned int wi, void *data) {
     if (a->s == 1u) {
       qdq_dw_linear_s1(out_c, in_c, wc, a->K, a->H, a->W, a->OH, a->OW,
                        a->PR, a->pt, a->pl, a->pad, a->total_pos, a->loff,
-                       a->scale_mul[c], a->bias_scaled[c], v_in, v_outp, mc);
+                       a->scale_mul[c], a->bias_scaled[c], v_in, v_outp, mc,
+                       v_outp + a->out_cap_al);
     } else {
       qdq_dw_linear_s2(out_c, in_c, wc, a->K, a->H, a->W, a->OH, a->OW,
                        a->PR, a->pt, a->pl, a->pad, a->total_pos, a->loff,
-                       a->scale_mul[c], a->bias_scaled[c], v_in, v_outp, mc);
+                       a->scale_mul[c], a->bias_scaled[c], v_in, v_outp, mc,
+                       v_outp + a->out_cap_al);
     }
   }
   asm volatile("syncht" ::: "memory");
@@ -3081,10 +3129,7 @@ static void qdq_dw_ch_worker(unsigned int nth, unsigned int wi, void *data) {
     for (uint32_t c = 0; c < cvalid; ++c) {
       uint8_t *dst_c = a->out_q + (size_t) (cbase + c) * S;
       const uint8_t *src_c = O + (size_t) c * OCH;
-      for (uint32_t oh = 0; oh < OH; ++oh) {
-        qdq_copy_bytes_hvx(dst_c + (size_t) oh * OW,
-                           src_c + (size_t) oh * OP, OW);
-      }
+      qdq_copy_rows_compact_tmp(dst_c, src_c, OP, OH, OW, T);
     }
     asm volatile("syncht" ::: "memory");
   }
@@ -3284,6 +3329,8 @@ static int op_conv2d_qdq_dw(const openhex_htp_desc_t *d) {
     args.total_pos = total_pos; args.loff = loff;
     args.scale_mul = scale_mul; args.bias_scaled = bias_scaled;
     args.in_cap = in_cap; args.s = s; args.meta = dw_meta;
+    args.out_cap_al = ((size_t) out_cap + 127u) & ~(size_t) 127u;
+    if (args.out_cap_al + (size_t) S + 512u > sizeof(g_dw_lin_out[0])) return AEE_EFAILED;
     const uint32_t nth = (C >= 2u) ? (C < DW_NTHREADS ? C : DW_NTHREADS) : 1u;
     openhex_parallel_run(qdq_dw_worker, &args, nth);
     asm volatile("syncht" ::: "memory");

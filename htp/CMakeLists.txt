@@ -19,6 +19,7 @@ add_library(${HTP_LIB} SHARED
     main.c
     hmx_f16_core.c
     hmx_qdq_core.c
+    llama/work-queue.c
     openhex_htp_skel.c)
 
 build_idl(openhex_htp.idl ${HTP_LIB})

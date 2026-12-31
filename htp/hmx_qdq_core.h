@@ -52,6 +52,64 @@ void openhex_qdq_pack_taps_k32_q8(uint8_t *wt_tiles0, float *wt_scales0,
                                   const uint32_t *tap_off, uint32_t K,
                                   uint32_t sw, float scale_x, int zp_x);
 
+// Direct orientation (A=activation u8, B=weight s8) fixed-scale QDQ helpers.
+// Packed layout: tiles (n_col_tiles*n_kt*1024 bytes, pair-interleaved as core
+// expects), scales (128-byte aligned), bias banks (128-byte aligned).  Per
+// channel scales store w_scale * scale_const * 2^p so decode is just
+// out_u8 = round(int16 * scale + bias_scaled).
+void openhex_qdq_pack_conv_w_direct(uint8_t *tiles, int32_t *l1_out,
+                                    int32_t *sum_out, float *wscale_out,
+                                    const int8_t *w, const float *w_scale,
+                                    uint32_t Cout, uint32_t K);
+
+// Scan uint8 activation tensor (n bytes) and return byte min/max via HVX.
+void openhex_qdq_scan_u8_minmax(const uint8_t *p, size_t n,
+                                uint32_t *qmin, uint32_t *qmax);
+
+// Byte-add a constant (s>=0) or byte-subtract (-s) to all bytes of n_bytes
+// (n_bytes multiple of 128).  Caller guarantees valid bytes do not overflow /
+// underflow; stale padding word values may wrap inside their 32-bit word.
+void openhex_qdq_shift_bytes(uint8_t *p, size_t n_bytes, int32_t s);
+
+// Build runtime special-math per-channel scales and bias banks from packed
+// l1/sum/wscale tables and an activation max deviation (0..128).
+void openhex_qdq_build_scales_bias(float *scales, uint8_t *bias_banks,
+                                   const int32_t *l1_in, const int32_t *sum_in,
+                                   const float *wscale, uint32_t n_col_tiles,
+                                   uint32_t n_groups, uint32_t maxdev,
+                                   float scale_const);
+
+// bias_dyn = bias_base + delta * coef for n_col_tiles*32 floats (HVX).
+void openhex_qdq_build_dyn_bias(float *bias_dyn, const float *bias_base,
+                                const float *coef, uint32_t n_floats,
+                                float delta);
+
+void openhex_qdq_pack_act_1x1_a(uint8_t *act_tiles, const uint8_t *x,
+                                uint32_t Cin, uint32_t S, uint32_t row_base,
+                                uint32_t n_rt, uint32_t n_kt);
+
+void openhex_qdq_act_scatter_sync(const uint8_t *act_base);
+
+// Pack one segment (up to 32 consecutive output spatial positions within one
+// output row) of row-wise im2col uint8 data into A tiles.  base points at the
+// first tap position (base+0) for output column 0; tap_off[k] is the byte
+// offset of tap k; sw=1/2 selects stride.  Rows [row_off, row_off+32) (clamped
+// to 63) of the 64-row tile are written; rows beyond the segment length are
+// overwritten by subsequent segments.
+void openhex_qdq_pack_segment_a(uint8_t *tiles_rt, const uint8_t *base,
+                                const uint32_t *tap_off, uint32_t K,
+                                uint32_t sw, uint32_t row_off, uint32_t len,
+                                uint8_t pad);
+
+void openhex_qdq_decode_out_u8_direct(uint8_t *out, uint32_t S,
+                                      const uint8_t *out_tiles,
+                                      uint32_t n_rt, uint32_t n_col_tiles,
+                                      const float *wt_scales,
+                                      uint32_t n_groups,
+                                      const float *bias_scaled,
+                                      uint8_t *v_trans, uint32_t Cout,
+                                      uint32_t K, uint32_t row_base);
+
 // INT8 HMX GEMM core wrapper.
 void openhex_qdq_gemm_core(uint8_t *out_tiles, const uint8_t *act_tiles,
                            const float *act_scales, const uint8_t *wt_tiles,
@@ -76,5 +134,10 @@ void openhex_qdq_decode_out_u8_chunks(uint8_t *out, uint32_t dst_ld,
                                       const float *row_bias,
                                       float out_scale, int out_zp,
                                       float second_scale);
+
+// Run a callback across up to 4 HTP HVX worker threads (index 0 runs on
+// caller thread). Returns actual number of participating threads.
+typedef void (*OpenHexParallelFn)(unsigned int nth, unsigned int wi, void *data);
+int openhex_parallel_run(OpenHexParallelFn fn, void *data, unsigned int nth);
 
 #endif

@@ -7,6 +7,8 @@
 
 // fp32 [N][K] -> fp16 HMX weight tiles. N, K zero-padded to multiples of 32.
 void openhex_hmx_pack_f32_weight_to_fp16_tiles(__fp16 *tiles, const float *w, uint32_t N, uint32_t K);
+// Same, but source is [K][N] row-major (transposed weight layout, e.g. MatMul B).
+void openhex_hmx_pack_f32_weight_transposed_to_fp16_tiles(__fp16 *tiles, const float *w, uint32_t N, uint32_t K);
 
 // fp32 [M][K] -> fp16 activation tiles. M, K zero-padded to multiples of 32.
 void openhex_hmx_pack_f32_act_to_fp16_tiles(__fp16 *tiles, const float *a, uint32_t M, uint32_t K);

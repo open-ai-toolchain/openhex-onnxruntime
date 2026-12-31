@@ -82,6 +82,34 @@ void openhex_hmx_pack_f32_weight_to_fp16_tiles(__fp16 *tiles, const float *w,
     asm volatile("syncht" ::: "memory");
 }
 
+void openhex_hmx_pack_f32_weight_transposed_to_fp16_tiles(__fp16 *tiles, const float *w,
+                                                           uint32_t N, uint32_t K) {
+    const uint32_t n_k_tiles = (K + 31u) / 32u;
+    const uint32_t n_col_tiles = (N + 31u) / 32u;
+    if (n_k_tiles == 0 || n_col_tiles == 0) return;
+    // Source w is [K][N] row-major; HMX tile expects [N][K].
+    for (uint32_t ct = 0; ct < n_col_tiles; ++ct) {
+        for (uint32_t kt = 0; kt < n_k_tiles; ++kt) {
+            __fp16 *tile = tiles + ((size_t) ct * n_k_tiles + kt) * HMX_TILE_ELMS;
+            for (uint32_t p = 0; p < 16; ++p) {
+                const uint32_t k0 = kt * 32 + 2 * p;
+                const uint32_t k1 = k0 + 1;
+                for (uint32_t n = 0; n < 32; ++n) {
+                    const uint32_t col = ct * 32 + n;
+                    float v0 = 0.0f, v1 = 0.0f;
+                    if (col < N) {
+                        if (k0 < K) v0 = w[(size_t) k0 * N + col];
+                        if (k1 < K) v1 = w[(size_t) k1 * N + col];
+                    }
+                    tile[p * 64 + 2 * n + 0] = (__fp16) v0;
+                    tile[p * 64 + 2 * n + 1] = (__fp16) v1;
+                }
+            }
+        }
+    }
+    asm volatile("syncht" ::: "memory");
+}
+
 // ---------------------------------------------------------------------------
 // HMX FP16 32x32 tile GEMM core (activation [M][K] tiles, weight [K][N] tiles).
 //   output[M][N] += activation[M][K] x weight[K][N]

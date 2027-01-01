@@ -2193,8 +2193,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       const int64_t Cin_i = info.w_shape.size() > 1 ? info.w_shape[1] : 0;
       const int64_t KH_i = info.w_shape.size() > 2 ? info.w_shape[2] : 1;
       const int64_t KW_i = info.w_shape.size() > 3 ? info.w_shape[3] : 1;
-      const bool tap_major = input_blocked &&
-          ((Cin_i % 32) == 0 || (KH_i * KW_i) == 1);
+      const bool tap_major = input_blocked;
       const uint32_t n_kt = tap_major
           ? static_cast<uint32_t>(KH_i * KW_i * ((Cin_i + 31) / 32))
           : (info.K + 31u) / 32u;

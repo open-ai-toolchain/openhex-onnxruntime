@@ -1,4 +1,18 @@
-# QNN Comparison Method (v0.1)
+# QNN Comparison Method (v0.1 origin, updated for v0.3 INT8/QDQ)
+
+> **v0.3 INT8/QDQ A/B/C/D report:** [`docs/v0.3_int8_report.md`](v0.3_int8_report.md)
+> and [`benchmarks/reports/device_v03_summary.md`](../benchmarks/reports/device_v03_summary.md).
+> All five rows use the same official 8-bit quantized QDQ ONNX models and precision.
+> A uses `qairt-throughput-net-run` on device HTP (mean only; no p50). B/C/D use the
+> same `openhex_bench` runner protocol (warmup 10 / runs 50 × 3 fresh processes, median
+> of p50s): B = ORT+QNN EP (`--ep qnn`), C = OpenHex v0.3 fixed-scale INT8
+> (`OPENHEX_QDQ_INT8=1 --ep openhex`, no QNN deps), D = ORT CPU EP (`--ep cpu`).
+> Results (ms): MNIST A 2.537 mean / B 0.910 / C **0.252** / D 0.046; MobileNetV2
+> A 2.848 / B 2.398 / C **3.477** / D 4.916; SqueezeNet A 2.595 / B 1.886 / C **2.608**
+> / D 3.278; ResNet50 A 4.035 / B 8.264 / C **7.223** / D 31.639; EfficientNet-Lite4
+> A 3.682 / B 4.954 / C **7.949** / D 16.253. A/B/C/D model files, preprocessing,
+> accuracy and reproduction commands are in the v0.3 report. The v0.1 FP32/FP16
+> comparison methodology below is retained as historical context.
 
 OpenHex has **zero QNN dependency**. QNN only appears as an external comparison configuration.
 

@@ -46,3 +46,9 @@ Host planner (`src/openhex_ep/htp/ort_htp_plan.cc`, `htp_dynamic.cc`) supports s
 - Planner: supports QDQ NodeUnits; folds constant `DequantizeLinear` weights/biases (INT8/UINT8/INT32 -> FLOAT) with per-tensor or per-axis scales (Conv axis 0, MatMul axis 1); tracks raw byte sizes for quantized intermediate tensors; converts dynamic batch dims to static batch=1 in prepared artifacts.
 - Models covered: official `mobilenetv2-12-qdq`, `squeezenet1.0-13-qdq`, `resnet50-v1-12-qdq`, `efficientnet-lite4-11-qdq` (SSD QDQ replacement), plus deterministically derived `mnist-12-qdq` from official `mnist-12-int8` QOperator. ShuffleNet-v2 QDQ is not yet covered (`Split`, `Transpose` channel shuffle, 2+ input `Concat`).
 - Current execution is functional only: float Conv on dequantized weights with QDQ passes; fixed-scale INT8 HMX Conv/MatMul fusion is next. See `docs/qdq_support.md`.
+
+## v0.3 fixed-scale INT8/QDQ runtime
+- Opt-in fixed-scale INT8 execution (`OPENHEX_QDQ_INT8=1`) for the five locked 8-bit QDQ models: MNIST (derived QDQ), MobileNetV2-12, SqueezeNet1.0-13, ResNet50-v1-12, EfficientNet-Lite4-11.
+- Planner fuses `DQ(UINT8 act) -> Conv/MatMul(INT8 weights) -> Q` into direct INT8 HMX ops and keeps activations UINT8 between quantized ops; supports fused residual Add (+Relu) chains, MatMul classifier fusion, quantized MaxPool/Concat/GlobalAveragePool/Reshape/Transpose plumbing, blocked HMX layout with NCHW conversion at boundaries, and M20 blocked-layout `QDQ_COPY_U8` fix.
+- Default path without `OPENHEX_QDQ_INT8` stays the functional float-QDQ path. Runtime has no QNN dependency; quantization/model-prep code remains under `quant/`.
+- Device results, model/quantization details, download/preprocessing and Quick Start: `docs/v0.3_int8_report.md` and `benchmarks/reports/device_v03_summary.md`.

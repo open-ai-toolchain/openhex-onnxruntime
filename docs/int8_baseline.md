@@ -1,4 +1,14 @@
-# INT8/QDQ baseline: 5 models QNN can run (M12.1)
+# INT8/QDQ baseline: 5 models QNN can run (M12.1 → v0.3)
+
+> **v0.3 status:** the fixed-scale INT8/QDQ runtime is implemented and measured. Model
+> selection, quantization format, download/preprocessing, A/B/C/D protocol, accuracy and
+> reproducible Xiaomi 13 steps are consolidated in
+> [`docs/v0.3_int8_report.md`](v0.3_int8_report.md). Current OpenHex C p50 vs QNN A mean:
+> MNIST **0.252** vs 2.537 ms (C faster); MobileNetV2 **3.477** vs 2.848 ms (1.22x);
+> SqueezeNet **2.608** vs 2.595 ms (parity); ResNet50 **7.223** vs 4.035 ms (1.79x);
+> EfficientNet-Lite4 **7.949** vs 3.682 ms (2.16x). All are single-digit ms; the three
+> larger models are not yet at QNN parity. The M12.1 locked baseline and original plan
+> below are kept for history.
 
 Decision: **AIMET integration is postponed.** Focus is now on optimizing OpenHex
 ONNX Runtime execution of fixed official INT8/QDQ model files, using QNN on the same
@@ -99,18 +109,13 @@ Notes:
 - The 50-image subset is a directional check; full 50k validation evaluation remains a
   later step.
 
-## OpenHex C current position vs QNN A INT8 baseline
+## OpenHex C current position vs QNN A INT8 baseline (superseded by v0.3)
 
-Current OpenHex C functional QDQ path (float Conv on dequantized weights + QDQ passes)
-p50 from `docs/qdq_support.md`:
-
-| Model | OpenHex C p50 (ms) | QNN A mean (ms) | Gap |
-|---|---:|---:|---:|
-| mnist-12-qdq | 0.415 | 2.529 | C faster (1.7x) |
-| mobilenetv2-12-qdq | 82.941 | 2.868 | 28.9x slower |
-| squeezenet1.0-13-qdq | 22.408 | 2.586 | 8.7x slower |
-| resnet50-v1-12-qdq | 182.954 | 4.032 | 45.4x slower |
-| efficientnet-lite4-11-qdq | 746.728 | 3.626 | 206.0x slower |
+Historical M12 position (functional float QDQ path, before fixed-scale INT8 execution;
+p50 from `docs/qdq_support.md`): MNIST 0.415, MobileNetV2 82.941, SqueezeNet 22.408,
+ResNet50 182.954, EfficientNet-Lite4 746.728 ms. **Superseded** by v0.3 fixed-scale
+INT8 results (MNIST 0.252, MobileNetV2 3.477, SqueezeNet 2.608, ResNet50 7.223,
+EfficientNet-Lite4 7.949 ms p50) in [`docs/v0.3_int8_report.md`](v0.3_int8_report.md).
 
 This confirms the plan: keep the 5 INT8/QDQ models fixed and optimize OpenHex C runtime
 execution of QDQ graphs, not the quantization pipeline.

@@ -1,4 +1,15 @@
-# Benchmark Policy (v0.1)
+# Benchmark Policy (v0.1 origin; v0.3 INT8/QDQ update)
+
+> **v0.3 INT8/QDQ benchmark policy:** the five locked models are official 8-bit QDQ ONNX
+> files (INT8 weights + UINT8 activations). A = `qairt-throughput-net-run --backend htp
+> --perf_profile balanced --duration_sec 2 --warmup 1` (min/mean/max only, no p50).
+> B/C/D = `openhex_bench` warmup 10 / runs 50 × 3 independent processes, median p50 with
+> per-rep ranges; B = ORT+QNN EP, C = OpenHex v0.3 (`OPENHEX_QDQ_INT8=1`, direct HTP, no
+> QNN), D = ORT CPU EP. Latency input is the same deterministic synthetic float32 tensor
+> for all four; accuracy uses 50 real ImageNet images with model-specific preprocessing
+> and MNIST official test input. Reports:
+> `benchmarks/reports/device_v03_summary.md`, `device_v03_results.csv`, and
+> `docs/v0.3_int8_report.md`. The v0.1/v0.2 FP32/FP16 policy below is historical.
 
 ## Locked comparison matrix (4 columns)
 - **A. QNN native**: QNN SDK direct run (model converted to QNN container); optional if conversion unavailable (must be marked N/A with reason).

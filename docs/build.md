@@ -1,6 +1,41 @@
-# Build Guide (v0.1 skeleton)
+# Build Guide (v0.3)
 
 ## Host tools (no root required)
+
+### v0.3 8-bit QDQ Quick Start (summary)
+
+For the complete model/quantization details, A/B/C/D report and Xiaomi 13 steps see
+[`docs/v0.3_int8_report.md`](v0.3_int8_report.md). Minimal path:
+
+```bash
+source scripts/env/openhex_env.sh
+./scripts/models/download_qdq_models.sh --prepare
+./scripts/build/build_htp_dsp.sh
+./scripts/build/integrate_ort.sh
+./scripts/build/build_ort_android.sh --mode openhex --target onnxruntime --jobs 10
+./scripts/build/package_ort_android.sh --mode openhex
+# -> dist/ort-openhex-android-arm64/{lib,bin,htp,include}
+```
+
+Deploy `libonnxruntime.so`, `openhex_bench`, and `htp/libopenhex-htp-v73.so` to
+`/data/local/tmp/openhex/ort-openhex/` and push the prepared `*-static.onnx` models to
+`/data/local/tmp/openhex/models/`. Run column C with:
+
+```bash
+adb shell 'cd /data/local/tmp/openhex/ort-openhex && \
+  export LD_LIBRARY_PATH=$PWD/lib \
+         ADSP_LIBRARY_PATH="$PWD/htp;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp" \
+         OPENHEX_QDQ_INT8=1 && \
+  ./bin/openhex_bench --model /data/local/tmp/openhex/models/mobilenetv2-12-qdq-static.onnx \
+    --ep openhex --warmup 10 --runs 50 --output-json /tmp/c.json'
+```
+
+`integrate_ort.sh` syncs the current `src/openhex_ep` + `htp/openhex_htp_common.h` +
+`htp/generated/*` into `~/openhex-src/onnxruntime-openhex`; re-run it after EP changes
+before rebuilding ORT. `package_ort_android.sh --mode openhex` builds the self-contained
+dist (including `openhex_bench`/`openhex_run`) and copies
+`build/htp/libopenhex-htp-v73.so` (produced by `build_htp_dsp.sh`). Do not put the
+Hexagon SDK stub `libcdsprpc.so` in `LD_LIBRARY_PATH`.
 ```bash
 source scripts/env/openhex_env.sh
 ./scripts/env/setup_tools.sh

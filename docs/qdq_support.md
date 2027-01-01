@@ -1,9 +1,46 @@
-# OpenHex C support for official QDQ quantized models (M12)
+# OpenHex C support for official QDQ quantized models (M12 → v0.3)
 
-OpenHex C now executes the official ONNX Model Zoo **QDQ** INT8 models (INT8 weights +
-UINT8 activations, per-tensor activation quantization, per-tensor or per-axis weight
+> **v0.3 update:** OpenHex C now executes these five 8-bit QDQ models through a
+> **fixed-scale INT8 runtime** (`OPENHEX_QDQ_INT8=1`): fused INT8 HMX Conv/MatMul and
+> depthwise Conv, UINT8 quantized plumbing (MaxPool/Concat/GAP/Reshape/Transpose),
+> fused residual Add (+Relu), and direct uint8 requantization. Latency on Xiaomi 13
+> (p50): MNIST 0.252 ms, MobileNetV2 3.477 ms, SqueezeNet 2.608 ms, ResNet50 7.223 ms,
+> EfficientNet-Lite4 7.949 ms. Full A/B/C/D tables, accuracy, model/quantization details,
+> download/preprocessing and Quick Start are in
+> [`docs/v0.3_int8_report.md`](v0.3_int8_report.md). The default float-graph QDQ path
+> remains intact when `OPENHEX_QDQ_INT8` is not set. M20 fixed `QDQ_COPY_U8` layout for
+> blocked tensors (MNIST reshape→MatMul) so MNIST matches ORT CPU exactly on the official
+> test input. The M12 notes below are kept as historical implementation context.
+
+## v0.3 fixed-scale INT8/QDQ summary
+
+- Planner (`src/openhex_ep/htp/ort_htp_plan.cc`) fuses
+  `DequantizeLinear(UINT8 activation) → Conv/MatMul(INT8 weights) → QuantizeLinear` and
+  keeps activations UINT8 between quantized ops.
+- DSP kernels (`htp/hmx_qdq_core.{c,h}`, `htp/main.c`) use fixed model scales/zero
+  points with exact `q_x - zp_x = B0 + 128*C1` HMX special-math decomposition,
+  per-channel scale/bias tables, folded requantization, tap-major blocked packing,
+  VTCM weight cache, fused Add/Relu chains, and fast decode/pool/depthwise paths.
+- Quantized plumbing ops: MaxPool, Concat, GlobalAveragePool, Reshape/Flatten/Squeeze
+  copy, Transpose; NHWC EfficientNet input Transpose; blocked↔NCHW conversion at
+  boundaries. Blocked `QDQ_COPY_U8` inputs are converted to NCHW before reshape (M20).
+- Gating: `OPENHEX_QDQ_INT8=1` enables fixed-scale INT8 execution; default stays the
+  functional float-QDQ path. Quantization algorithms unchanged; model-prep code under
+  `quant/`; runtime has no QNN dependency.
+- Model download/checksum lock: `scripts/models/qdq_models.lock.json` +
+  `scripts/models/download_qdq_models.sh --prepare`. Prepared static artifacts and
+  SHA-256: see `docs/v0.3_int8_report.md`.
+
+## M12 historical notes (functional float-QDQ path)
+
+M12 functional support executed the official ONNX Model Zoo **QDQ** INT8 models
+(INT8 weights + UINT8 activations, per-tensor activation quantization, per-tensor or per-axis weight
 quantization) through the normal `OpenHexExecutionProvider` direct-HTP path. The
-implementation is functional first: Q/DQ operate on the float graph so all existing
+implementation first kept Q/DQ on the float graph so existing OpenHex kernels,
+epilogue fusion, and chain execution worked; fused INT8 HMX convolution followed in
+M13–M20. The original M12 notes are retained below for history.
+
+Functional overview: Q/DQ operate on the float graph so all existing
 OpenHex kernels, epilogue fusion, and chain execution keep working; fused INT8 HMX
 convolution is the next optimization milestone (see Limitations).
 
@@ -28,8 +65,8 @@ chosen because it only needed input `Transpose`, `AveragePool`, `Squeeze`, `MatM
 source scripts/env/openhex_env.sh
 # downloads/quant_models/ contains the official .onnx files from onnx/models
 # (downloads are gitignored; MNIST has no official QDQ so it is rewritten deterministically).
-python3 quant/model_prep/prepare_qdq_models.py
-# -> artifacts/quant_models/*-static.onnx (ORT basic optimization + inferred value_info)
+./scripts/models/download_qdq_models.sh            # fetch + sha256-verify official source files
+python3 quant/model_prep/prepare_qdq_models.py     # -> artifacts/quant_models/*-static.onnx
 ```
 
 `prepare_qdq_models.py` calls `quant/model_prep/convert_qoperator_to_qdq.py` for MNIST. The
@@ -65,7 +102,7 @@ Files changed for M12:
 - `src/runner/openhex_bench.cc`: `--input-file <raw float32/uint8>`,
   `--input-count N`, `--dump-all-outputs <raw float32>` for real-image accuracy sweeps.
 
-## Device results (Xiaomi 13 / SM8550 / HTP v73)
+## M12 device results (historical functional path)
 
 Benchmark command (warmup 2 / runs 10, deterministic bench input, ORT CPU QDQ reference
 computed on the same `*-static.onnx` input):
@@ -143,7 +180,7 @@ FP32 77.70%), MNIST-12-int8 top-1 error 1.1%.
   SqueezeNet 2.586 ms, ResNet50 4.032 ms, EfficientNet-Lite4 3.626 ms. Full details,
   commands, and the M13 optimization plan are in [`docs/int8_baseline.md`](int8_baseline.md).
 
-## Limitations and next milestones
+## M12 limitations and next milestones (historical; addressed in v0.3)
 
 1. **Performance**: fuse `DequantizeLinear -> Conv -> QuantizeLinear` patterns into a
    true INT8/W8A8 HMX Conv kernel using the model-provided fixed activation/weight

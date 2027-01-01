@@ -146,6 +146,64 @@ bool HtpExecState::Init(HtpSession& session, const HtpGraphPlan& plan) {
     if (it == offsets.end()) continue;
     std::memcpy(base + it->second, t.init_data.data(), t.init_data.size());
   }
+  chain_tpl.clear();
+  chain_tpl.reserve(plan.nodes.size());
+  for (const auto& node : plan.nodes) {
+    openhex_htp_desc_t desc = node.desc;
+    for (size_t i = 0; i < 8; ++i) {
+      desc.ptr_bytes[i] = node.ptr_bytes[i];
+      desc.ptr_flags[i] = node.ptr_flags[i];
+      desc.ptr[i] = 0;
+      if (node.ptr_names[i].empty()) continue;
+      auto oit = offsets.find(node.ptr_names[i]);
+      if (oit == offsets.end()) {
+        std::fprintf(stderr, "[openhex][htp] missing offset for tensor %s (node %s op %s)\n",
+                     node.ptr_names[i].c_str(), node.name.c_str(), node.op_type.c_str());
+        return false;
+      }
+      desc.ptr[i] = oit->second;  // arena-relative until rebased
+    }
+    chain_tpl.push_back(desc);
+  }
+  has_chain = !chain_tpl.empty();
+  chain_meta = openhex_htp_desc_t{};
+  chain_meta.op = OPENHEX_HTP_OP_EXEC_CHAIN;
+  chain_meta.ndim = OPENHEX_HTP_MAX_DIMS;
+  chain_meta.attrs[0] = static_cast<int64_t>(chain_tpl.size());
+  input_spans.clear();
+  for (const auto& in : plan.runtime_inputs) {
+    auto tit = plan.tensors.find(in.first);
+    auto oit = offsets.find(in.first);
+    if (tit == plan.tensors.end() || oit == offsets.end()) return false;
+    HtpExecStatSpan sp;
+    sp.index = in.second;
+    sp.offset = oit->second;
+    sp.bytes = tit->second.numel * sizeof(float);
+    input_spans.push_back(sp);
+  }
+  output_spans.clear();
+  for (size_t i = 0; i < plan.output_names.size(); ++i) {
+    auto oit = offsets.find(plan.output_names[i]);
+    auto tit = plan.tensors.find(plan.output_names[i]);
+    if (oit == offsets.end() || tit == plan.tensors.end()) return false;
+    HtpExecStatSpan sp;
+    sp.index = static_cast<int>(i);
+    sp.offset = oit->second;
+    sp.bytes = tit->second.numel * sizeof(float);
+    output_spans.push_back(sp);
+  }
+  if (has_chain) {
+    // Write the chain descriptors with DSP virtual addresses into the arena.
+    const uint64_t dsp = session.dsp_base();
+    const size_t chain_bytes = chain_tpl.size() * sizeof(openhex_htp_desc_t);
+    if (chain_bytes > chain_capacity) return false;
+    std::vector<openhex_htp_desc_t> patched = chain_tpl;
+    for (auto& d : patched)
+      for (size_t i = 0; i < 8; ++i)
+        if (d.ptr[i]) d.ptr[i] += dsp;
+    std::memcpy(base + chain_offset, patched.data(), chain_bytes);
+    chain_dsp_base = dsp;
+  }
   if (!session.SyncFull()) {
     std::fprintf(stderr, "[openhex][htp] initial cache sync failed\n");
     return false;
@@ -184,91 +242,69 @@ bool ExecuteHtpPlan(const HtpGraphPlan& plan, HtpExecState& state, HtpSession& s
   if (!state.ok) return false;
   char* base = static_cast<char*>(session.arena().host);
 
-  for (const auto& in : plan.runtime_inputs) {
+  for (const auto& sp : state.input_spans) {
     const OrtValue* value = nullptr;
-    if (!CheckStatus(api, api->KernelContext_GetInput(context, static_cast<size_t>(in.second), &value),
+    if (!CheckStatus(api, api->KernelContext_GetInput(context, static_cast<size_t>(sp.index), &value),
                      "KernelContext_GetInput"))
       return false;
     if (!value) return false;
     void* src = nullptr;
     if (!CheckStatus(api, api->GetTensorMutableData(const_cast<OrtValue*>(value), &src), "GetTensorMutableData"))
       return false;
-    auto tit = plan.tensors.find(in.first);
-    if (tit == plan.tensors.end()) return false;
-    auto oit = state.offsets.find(in.first);
-    if (oit == state.offsets.end()) return false;
-    std::memcpy(base + oit->second, src, tit->second.numel * sizeof(float));
+    std::memcpy(base + sp.offset, src, sp.bytes);
   }
 
   const bool profile = std::getenv("OPENHEX_HTP_PROFILE") != nullptr;
-  std::vector<openhex_htp_desc_t> chain;
-  if (!profile && !plan.nodes.empty()) chain.reserve(plan.nodes.size());
-  for (const auto& node : plan.nodes) {
-    openhex_htp_desc_t desc = node.desc;
-    for (size_t i = 0; i < 8; ++i) {
-      desc.ptr_bytes[i] = node.ptr_bytes[i];
-      desc.ptr_flags[i] = node.ptr_flags[i];
-      if (node.ptr_names[i].empty()) {
-        desc.ptr[i] = 0;
-        continue;
-      }
-      auto oit = state.offsets.find(node.ptr_names[i]);
-      if (oit == state.offsets.end()) {
-        std::fprintf(stderr, "[openhex][htp] missing offset for tensor %s (node %s op %s)\n",
-                     node.ptr_names[i].c_str(), node.name.c_str(), node.op_type.c_str());
-        return false;
-      }
-      desc.ptr[i] = session.dsp_base() + oit->second;
-    }
-    if (profile) {
+  if (profile) {
+    std::vector<openhex_htp_desc_t> chain = state.chain_tpl;
+    const uint64_t dsp = session.dsp_base();
+    for (size_t k = 0; k < chain.size(); ++k) {
+      openhex_htp_desc_t desc = chain[k];
+      for (size_t i = 0; i < 8; ++i)
+        if (desc.ptr[i]) desc.ptr[i] += dsp;
       const auto t0 = std::chrono::steady_clock::now();
       if (!session.Execute(&desc)) {
-        std::fprintf(stderr, "[openhex][htp] node %s (%s) failed\n", node.name.c_str(), node.op_type.c_str());
+        const std::string& nm = k < plan.nodes.size() ? plan.nodes[k].name : std::string();
+        std::fprintf(stderr, "[openhex][htp] node %s failed\n", nm.c_str());
         return false;
       }
       const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                           std::chrono::steady_clock::now() - t0).count();
+      const std::string& nm = k < plan.nodes.size() ? plan.nodes[k].name : std::string();
+      const std::string& ot = k < plan.nodes.size() ? plan.nodes[k].op_type : std::string();
       std::fprintf(stderr, "[openhex][prof] %-44s %-18s %lld us\n",
-                   node.name.c_str(), node.op_type.c_str(), (long long) us);
-    } else {
-      chain.push_back(desc);
+                   nm.c_str(), ot.c_str(), (long long) us);
     }
-  }
-  if (!profile && !chain.empty()) {
-    const size_t chain_bytes = chain.size() * sizeof(openhex_htp_desc_t);
-    if (chain_bytes > state.chain_capacity) {
-      std::fprintf(stderr, "[openhex][htp] chain capacity %zu < %zu\n", state.chain_capacity, chain_bytes);
-      return false;
+  } else if (state.has_chain) {
+    const uint64_t dsp = session.dsp_base();
+    if (state.chain_dsp_base != dsp) {
+      std::vector<openhex_htp_desc_t> patched = state.chain_tpl;
+      for (auto& d : patched)
+        for (size_t i = 0; i < 8; ++i)
+          if (d.ptr[i]) d.ptr[i] += dsp;
+      const size_t chain_bytes = patched.size() * sizeof(openhex_htp_desc_t);
+      if (chain_bytes > state.chain_capacity) return false;
+      std::memcpy(base + state.chain_offset, patched.data(), chain_bytes);
+      state.chain_dsp_base = dsp;
     }
-    std::memcpy(base + state.chain_offset, chain.data(), chain_bytes);
-    openhex_htp_desc_t meta;
-    std::memset(&meta, 0, sizeof(meta));
-    meta.op = OPENHEX_HTP_OP_EXEC_CHAIN;
-    meta.ndim = OPENHEX_HTP_MAX_DIMS;
-    meta.attrs[0] = static_cast<int64_t>(chain.size());
-    meta.ptr[0] = session.dsp_base() + state.chain_offset;
+    openhex_htp_desc_t meta = state.chain_meta;
+    meta.ptr[0] = dsp + state.chain_offset;
     if (!session.Execute(&meta)) {
-      std::fprintf(stderr, "[openhex][htp] exec chain failed (%zu nodes)\n", chain.size());
+      std::fprintf(stderr, "[openhex][htp] exec chain failed (%zu nodes)\n", state.chain_tpl.size());
       return false;
     }
   }
 
-  for (size_t i = 0; i < plan.output_names.size(); ++i) {
-    const auto& name = plan.output_names[i];
-    auto oit = state.offsets.find(name);
-    if (oit == state.offsets.end()) {
-      std::fprintf(stderr, "[openhex][htp] missing output tensor %s\n", name.c_str());
-      return false;
-    }
-    const auto& shape = plan.output_shapes[i];
+  for (const auto& sp : state.output_spans) {
+    const auto& shape = plan.output_shapes[static_cast<size_t>(sp.index)];
     OrtValue* out = nullptr;
-    if (!CheckStatus(api, api->KernelContext_GetOutput(context, i, shape.data(), shape.size(), &out),
+    if (!CheckStatus(api, api->KernelContext_GetOutput(context, static_cast<size_t>(sp.index),
+                                                       shape.data(), shape.size(), &out),
                      "KernelContext_GetOutput"))
       return false;
     void* dst = nullptr;
     if (!CheckStatus(api, api->GetTensorMutableData(out, &dst), "GetTensorMutableData(output)")) return false;
-    auto tit = plan.tensors.find(name);
-    std::memcpy(dst, base + oit->second, tit->second.numel * sizeof(float));
+    std::memcpy(dst, base + sp.offset, sp.bytes);
   }
   return true;
 }

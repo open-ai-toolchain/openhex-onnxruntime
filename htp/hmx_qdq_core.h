@@ -60,11 +60,18 @@ void openhex_qdq_pack_taps_k32_q8(uint8_t *wt_tiles0, float *wt_scales0,
 void openhex_qdq_pack_conv_w_direct(uint8_t *tiles, int32_t *l1_out,
                                     int32_t *sum_out, float *wscale_out,
                                     const int8_t *w, const float *w_scale,
-                                    uint32_t Cout, uint32_t K);
+                                    uint32_t Cout, uint32_t K,
+                                    uint32_t Cin, uint32_t KH, uint32_t KW,
+                                    int tap_major, int trans_w);
 
 // Scan uint8 activation tensor (n bytes) and return byte min/max via HVX.
 void openhex_qdq_scan_u8_minmax(const uint8_t *p, size_t n,
                                 uint32_t *qmin, uint32_t *qmax);
+
+// Scan valid elements of a blocked uint8 activation tensor [rt][cb][2048]
+// (64 spatial pixels x 32 channels, pixel-major) without including padding.
+void openhex_qdq_scan_blocked_u8_minmax(const uint8_t *p, uint32_t C, uint32_t S,
+                                        uint32_t *qmin, uint32_t *qmax);
 
 // Byte-add a constant (s>=0) or byte-subtract (-s) to all bytes of n_bytes
 // (n_bytes multiple of 128).  Caller guarantees valid bytes do not overflow /
@@ -160,4 +167,28 @@ void openhex_qdq_decode_out_u8_chunks(uint8_t *out, uint32_t dst_ld,
 typedef void (*OpenHexParallelFn)(unsigned int nth, unsigned int wi, void *data);
 int openhex_parallel_run(OpenHexParallelFn fn, void *data, unsigned int nth);
 
+
+void openhex_qdq_copy_shift_bytes(uint8_t *dst, const uint8_t *src,
+                                  size_t n_bytes, int32_t s);
+typedef struct {
+    int enabled;
+    int mode;       // 0: q_conv + shortcut uint8 (blocked); 1: q_conv + prev tail int16
+    int relu;
+    int has_tail_out;
+    const uint8_t *shortcut;
+    const int16_t *tail_in;
+    int16_t *tail_out;
+    int32_t s0, off0, s1, off1, m, sh, rsh, zpoff, clo, chi;
+    uint32_t tr_in, tr_out;
+} QdqBlockAdd;
+
+void openhex_qdq_decode_blocked_direct(uint8_t *out, uint32_t S,
+                                       const uint8_t *out_tiles, uint32_t n_rt,
+                                       uint32_t n_col_tiles, uint32_t n_groups,
+                                       const float *wt_scales,
+                                       const float *bias_scaled, uint32_t Cout,
+                                       uint32_t row_base,
+                                       const QdqBlockAdd *add);
+void openhex_qdq_blocked_to_nchw(uint8_t *nchw, const uint8_t *blocked,
+                                 uint32_t C, uint32_t H, uint32_t W);
 #endif

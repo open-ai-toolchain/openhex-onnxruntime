@@ -56,6 +56,12 @@ struct HtpGraphPlan {
   std::vector<std::vector<int64_t>> output_shapes;
 };
 
+struct HtpExecStatSpan {
+  int index = 0;  // fused-node input/output index
+  size_t offset = 0;  // arena-relative byte offset
+  size_t bytes = 0;
+};
+
 struct HtpExecState {
   bool initialized = false;
   bool ok = false;
@@ -63,6 +69,15 @@ struct HtpExecState {
   std::unordered_map<std::string, size_t> offsets;  // name -> byte offset in arena (after desc page)
   size_t chain_offset = 0;  // arena offset reserved for batched EXEC_CHAIN descriptors
   size_t chain_capacity = 0;
+
+  // Prebuilt execution chain.  ptr[] stores arena-relative offsets; they are
+  // rebased when the shared arena is remapped (dsp_base changes).
+  std::vector<openhex_htp_desc_t> chain_tpl;
+  openhex_htp_desc_t chain_meta{};
+  uint64_t chain_dsp_base = 0;
+  bool has_chain = false;
+  std::vector<HtpExecStatSpan> input_spans;
+  std::vector<HtpExecStatSpan> output_spans;
 
   bool Init(HtpSession& session, const HtpGraphPlan& plan);
 };

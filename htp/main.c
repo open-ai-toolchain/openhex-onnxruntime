@@ -3698,6 +3698,17 @@ static int op_qdq_copy_u8(const openhex_htp_desc_t *d) {
   for (int i = 0; i < 4; ++i) n *= (size_t) d->odims[i];
   const uint8_t *in = (const uint8_t *) (uintptr_t) d->ptr[0];
   uint8_t *out = (uint8_t *) (uintptr_t) d->ptr[1];
+  if (d->attrs[0] != 0) {
+    // Input is in the HMX tile-major blocked layout: convert to NCHW linear
+    // before reshaping/requantizing into the consumer's linear layout.
+    const uint32_t C = (uint32_t) d->idims[1];
+    const uint32_t H = (uint32_t) d->idims[2];
+    const uint32_t W = (uint32_t) d->idims[3];
+    if ((size_t) C * H * W != n || n > sizeof(g_qdq_nchw_tmp)) return AEE_EBADPARM;
+    openhex_qdq_blocked_to_nchw(g_qdq_nchw_tmp, in, C, H, W);
+    asm volatile("syncht" ::: "memory");
+    in = g_qdq_nchw_tmp;
+  }
   qdq_requant_bytes_u8(out, in, n, d->fattr[0], d->fattr[1]);
   asm volatile("syncht" ::: "memory");
   return AEE_SUCCESS;

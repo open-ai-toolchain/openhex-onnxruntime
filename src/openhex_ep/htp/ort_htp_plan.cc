@@ -2420,6 +2420,9 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       SetDims(d.odims, Pad4(out_orig));
       for (int a = 0; a < 8; ++a) d.attrs[a] = info.attrs[a];
       for (int a = 0; a < 4; ++a) d.fattr[a] = info.fattr[a];
+      if (info.op_code == OPENHEX_HTP_OP_QDQ_COPY_U8) {
+        d.attrs[0] = q_blocked.count(info.x_q_name) ? 1 : 0;
+      }
       np.ptr_names[0] = info.x_q_name;
       if (info.op_code == OPENHEX_HTP_OP_QDQ_CONCAT_U8) {
         np.ptr_names[1] = info.b_q_name;

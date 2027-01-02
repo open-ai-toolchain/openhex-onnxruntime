@@ -1767,7 +1767,7 @@ static int op_pack_conv_qdq(const openhex_htp_desc_t *d) {
   const uint32_t n_kt = tap_major ? (KH * KW * ((Cin + 31u) / 32u)) : ((K + 31u) / 32u);
   const uint32_t n_groups = (n_kt + 63u) / 64u;
   const uint32_t n_col_real = (Cout + 31u) / 32u;
-  const uint32_t n_col = n_col_real + (n_col_real & 1u);
+  const uint32_t n_col = n_col_real;
   const size_t tiles_bytes = (size_t) n_col * n_kt * 1024u;
   const size_t l1_bytes = (size_t) n_col * n_groups * 32u * sizeof(int32_t);
   const size_t off_l1 = (tiles_bytes + 127u) & ~(size_t) 127u;
@@ -2517,7 +2517,7 @@ static int op_conv2d_qdq(const openhex_htp_desc_t *d) {
   const uint32_t K_gemm = n_kt * 32u;
   const uint32_t n_groups = (n_kt + 63u) / 64u;
   const uint32_t n_col_real = (M + 31u) / 32u;
-  const uint32_t n_col_tiles = n_col_real + (n_col_real & 1u);
+  const uint32_t n_col_tiles = n_col_real;
   const bool is_1x1 = (KH == 1 && KW == 1 && sh == 1 && sw == 1 &&
                        pt == 0 && pl == 0 && d->attrs[5] == 0 && d->attrs[6] == 0);
   const bool cache_in = tap_major && !is_1x1 && (KH > 1 || KW > 1);

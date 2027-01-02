@@ -565,6 +565,48 @@ bool IsOrtHtpNodeSupported(const Node& node) {
 std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const Node& fused_node) {
   auto plan = std::make_shared<HtpGraphPlan>();
 
+  // Compute live nodes: only nodes reachable backwards from graph outputs belong
+  // in the execution plan. Official QDQ graphs may contain dangling Q/DQ nodes
+  // (e.g. MNIST derived QDQ has two dead DequantizeLinear nodes); pruning them
+  // avoids both dead execution and inflated consumer counts that block Q/DQ fusion.
+  std::unordered_set<std::string> live_graph_outs;
+  for (const NodeArg* a : graph.GetOutputs()) {
+    if (a && a->Exists()) live_graph_outs.insert(a->Name());
+  }
+  std::unordered_map<std::string, const Node*> node_by_output;
+  for (auto idx : graph.GetNodesInTopologicalOrder()) {
+    const Node* n = graph.GetNode(idx);
+    if (!n) continue;
+    for (const NodeArg* o : n->OutputDefs()) {
+      if (o && o->Exists()) node_by_output[o->Name()] = n;
+    }
+  }
+  std::unordered_set<const Node*> live_nodes;
+  {
+    std::vector<const Node*> stack;
+    for (const auto& on : live_graph_outs) {
+      auto it = node_by_output.find(on);
+      if (it != node_by_output.end()) stack.push_back(it->second);
+    }
+    while (!stack.empty()) {
+      const Node* n = stack.back();
+      stack.pop_back();
+      if (!n || !live_nodes.insert(n).second) continue;
+      for (const NodeArg* in : n->InputDefs()) {
+        if (!in || !in->Exists()) continue;
+        auto it = node_by_output.find(in->Name());
+        if (it != node_by_output.end()) stack.push_back(it->second);
+      }
+    }
+  }
+  auto live_consumers = [&](const std::string& name) {
+    std::vector<const Node*> out;
+    for (const Node* c : graph.GetConsumerNodes(name)) {
+      if (c && live_nodes.count(c)) out.push_back(c);
+    }
+    return out;
+  };
+
   // Fold producer -> BatchNormalization (Conv, binary, pool) into a per-output-
   // channel affine epilogue on the producer. BN itself is dropped and the
   // producer writes directly to the BN output tensor. For Conv the BN bias is
@@ -600,7 +642,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
     };
     for (auto idx : graph.GetNodesInTopologicalOrder()) {
       const Node* cnode = graph.GetNode(idx);
-      if (!cnode) continue;
+      if (!cnode || !live_nodes.count(cnode)) continue;
       const std::string op = cnode->OpType();
       const bool is_conv = (op == "Conv");
       const bool is_bin = (op == "Add" || op == "Sub" || op == "Mul" || op == "Div");
@@ -651,7 +693,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
         Cout = out_dims[1];
       }
       if (Cout <= 0) continue;
-      auto cons = graph.GetConsumerNodes(cname);
+      auto cons = live_consumers(cname);
       const Node* bn = nullptr;
       bool dual = false;
       if (is_bin && cons.size() == 2) {
@@ -803,7 +845,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
     }
     for (auto idx : graph.GetNodesInTopologicalOrder()) {
       const Node* n = graph.GetNode(idx);
-      if (!n) continue;
+      if (!n || !live_nodes.count(n)) continue;
       for (const NodeArg* o : n->OutputDefs()) {
         if (o && o->Exists()) prod[o->Name()] = n;
       }
@@ -982,7 +1024,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
         if (bdq == nullptr && !graph.GetConstantInitializer(bname, true)) continue;
       }
       // Output QuantizeLinear (single consumer of Conv output).
-      auto cons = graph.GetConsumerNodes(conv_out);
+      auto cons = live_consumers(conv_out);
       if (cons.size() != 1 || !cons[0] || cons[0]->OpType() != "QuantizeLinear") continue;
       const Node* out_q = cons[0];
       if (out_q->OutputDefs().size() != 1 || !out_q->OutputDefs()[0] ||
@@ -1012,7 +1054,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
         continue;
       }
       const uint32_t n_col_real = static_cast<uint32_t>((Cout + 31) / 32);
-      const uint32_t n_col_tiles = n_col_real + (n_col_real & 1u);
+      const uint32_t n_col_tiles = n_col_real;
       std::vector<float> bias_base_scaled(static_cast<size_t>(n_col_tiles) * 32u, 0.0f);
       std::vector<float> bias_coef(static_cast<size_t>(n_col_tiles) * 32u, 0.0f);
       const float inv_y = (y_scale != 0.0f) ? (1.0f / y_scale) : 0.0f;
@@ -1095,15 +1137,15 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       qdq_convs[conv] = std::move(info);
 
       qdq_skip_nodes.insert(out_q);
-      if (graph.GetConsumerNodes(xdq->OutputDefs()[0]->Name()).size() == 1) {
+      if (live_consumers(xdq->OutputDefs()[0]->Name()).size() == 1) {
         qdq_skip_nodes.insert(xdq);
       }
       if (wdq->OutputDefs().size() == 1 &&
-          graph.GetConsumerNodes(wdq->OutputDefs()[0]->Name()).size() == 1) {
+          live_consumers(wdq->OutputDefs()[0]->Name()).size() == 1) {
         qdq_skip_nodes.insert(wdq);
       }
       if (bdq && bdq->OutputDefs().size() == 1 &&
-          graph.GetConsumerNodes(bdq->OutputDefs()[0]->Name()).size() == 1) {
+          live_consumers(bdq->OutputDefs()[0]->Name()).size() == 1) {
         qdq_skip_nodes.insert(bdq);
       }
     }
@@ -1165,7 +1207,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       bool wz_ok = true;
       for (int64_t z : w_zps_in) if (z != 0) { wz_ok = false; break; }
       if (!wz_ok) continue;
-      auto cons = graph.GetConsumerNodes(mm_out);
+      auto cons = live_consumers(mm_out);
       if (cons.size() != 1 || !cons[0] || cons[0]->OpType() != "QuantizeLinear") continue;
       const Node* out_q = cons[0];
       if (out_q->OutputDefs().size() != 1 || !out_q->OutputDefs()[0] || !out_q->OutputDefs()[0]->Exists()) continue;
@@ -1183,7 +1225,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       std::vector<int64_t> w_ints;
       if (!ReadTensorInts(*wtp, w_ints) || w_ints.size() != static_cast<size_t>(K) * N) continue;
       const uint32_t n_col_real = static_cast<uint32_t>((N + 31) / 32);
-      const uint32_t n_col_tiles = n_col_real + (n_col_real & 1u);
+      const uint32_t n_col_tiles = n_col_real;
       std::vector<float> bias_base_scaled(static_cast<size_t>(n_col_tiles) * 32u, 0.0f);
       std::vector<float> bias_coef(static_cast<size_t>(n_col_tiles) * 32u, 0.0f);
       const float inv_y = (y_scale != 0.0f) ? (1.0f / y_scale) : 0.0f;
@@ -1217,9 +1259,9 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       info.max_row_tiles = 1;
       qdq_convs[mm] = std::move(info);
       qdq_skip_nodes.insert(out_q);
-      if (graph.GetConsumerNodes(xdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(xdq);
+      if (live_consumers(xdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(xdq);
       if (wdq->OutputDefs().size() == 1 &&
-          graph.GetConsumerNodes(wdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(wdq);
+          live_consumers(wdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(wdq);
     }
 
     // Detect fixed-scale QDQ depthwise Conv patterns (group == Cin == Cout).
@@ -1333,7 +1375,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
         }
         if (bdq == nullptr && !graph.GetConstantInitializer(bname, true)) continue;
       }
-      auto cons = graph.GetConsumerNodes(conv_out);
+      auto cons = live_consumers(conv_out);
       if (cons.size() != 1 || !cons[0] || cons[0]->OpType() != "QuantizeLinear") continue;
       const Node* out_q = cons[0];
       if (out_q->OutputDefs().size() != 1 || !out_q->OutputDefs()[0] || !out_q->OutputDefs()[0]->Exists()) continue;
@@ -1373,11 +1415,11 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       info.x_zp = static_cast<int>(x_zp);
       qdq_dws[conv] = std::move(info);
       qdq_skip_nodes.insert(out_q);
-      if (graph.GetConsumerNodes(xdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(xdq);
+      if (live_consumers(xdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(xdq);
       if (wdq->OutputDefs().size() == 1 &&
-          graph.GetConsumerNodes(wdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(wdq);
+          live_consumers(wdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(wdq);
       if (bdq && bdq->OutputDefs().size() == 1 &&
-          graph.GetConsumerNodes(bdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(bdq);
+          live_consumers(bdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(bdq);
     }
 
     // Detect DQ -> op -> Q uint8-io patterns (MaxPool, Concat, GAP, layout copy).
@@ -1424,7 +1466,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       float xs = 0.0f; int64_t xzp = 0;
       if (!dq_scalar(xdq, &xs, &xzp)) continue;
       const std::string out_name = outs[0]->Name();
-      auto ocons = graph.GetConsumerNodes(out_name);
+      auto ocons = live_consumers(out_name);
       if (ocons.size() != 1 || !ocons[0] || ocons[0]->OpType() != "QuantizeLinear") continue;
       const Node* oq = ocons[0];
       if (oq->OutputDefs().size() != 1 || !oq->OutputDefs()[0] || !oq->OutputDefs()[0]->Exists()) continue;
@@ -1496,8 +1538,8 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
         info.fattr[2] = rb;
         info.fattr[3] = static_cast<float>(yzp) - static_cast<float>(bzp) * rb;
         qdq_skip_nodes.insert(oq);
-        if (graph.GetConsumerNodes(xdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(xdq);
-        if (graph.GetConsumerNodes(bdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(bdq);
+        if (live_consumers(xdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(xdq);
+        if (live_consumers(bdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(bdq);
         qdq_u8ops[node] = std::move(info);
         continue;
       } else if (is_gap) {
@@ -1538,7 +1580,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       if (!ok) continue;
       qdq_u8ops[node] = std::move(info);
       qdq_skip_nodes.insert(oq);
-      if (graph.GetConsumerNodes(xdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(xdq);
+      if (live_consumers(xdq->OutputDefs()[0]->Name()).size() == 1) qdq_skip_nodes.insert(xdq);
     }
 
     // Detect DQ -> Add (+Relu) -> Q residual chains.  Each Add stage becomes
@@ -1560,7 +1602,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
         st.add = add;
         st.shape = shape;
         const std::string add_out = outs[0]->Name();
-        auto ac = graph.GetConsumerNodes(add_out);
+        auto ac = live_consumers(add_out);
         const Node* relu = nullptr;
         bool ok = true;
         int relu_cnt = 0, other_cnt = 0;
@@ -1584,7 +1626,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
           eff_name = relu->OutputDefs()[0]->Name();
         }
         st.eff_name = eff_name;
-        auto ec = graph.GetConsumerNodes(eff_name);
+        auto ec = live_consumers(eff_name);
         std::vector<const Node*> qs;
         std::vector<const Node*> nexts;
         for (const Node* c : ec) {
@@ -1725,7 +1767,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
         for (int k = 0; k < 2; ++k) {
           auto pit = prod.find(ins[k]->Name());
           if (pit != prod.end() && pit->second && pit->second->OpType() == "DequantizeLinear" &&
-              graph.GetConsumerNodes(pit->second->OutputDefs()[0]->Name()).size() == 1) {
+              live_consumers(pit->second->OutputDefs()[0]->Name()).size() == 1) {
             qdq_skip_nodes.insert(pit->second);
           }
         }
@@ -1819,11 +1861,11 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
         if (!cand || cand->OpType() != "Conv") continue;
         const QdqConvInfo& ci0 = qdq_convs[cand];
         if (ci0.add_fused) continue;
-        auto qcons = graph.GetConsumerNodes(ci0.out_q_name);
+        auto qcons = live_consumers(ci0.out_q_name);
         if (qcons.size() != 1 || !qcons[0] || qcons[0]->OpType() != "DequantizeLinear") continue;
         const Node* bdq = qcons[0];
         if (bdq->OutputDefs().empty() || !bdq->OutputDefs()[0]) continue;
-        auto dcons = graph.GetConsumerNodes(bdq->OutputDefs()[0]->Name());
+        auto dcons = live_consumers(bdq->OutputDefs()[0]->Name());
         if (dcons.size() != 1 || dcons[0] != add) continue;
         const int cpos = topo_pos[cand];
         if (cpos > conv_pos_limit) continue;
@@ -1999,7 +2041,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       }
       const std::string qout = q->OutputDefs()[0]->Name();
       if (graph_outs.count(qout)) continue;
-      const auto consumers = graph.GetConsumerNodes(qout);
+      const auto consumers = live_consumers(qout);
       if (consumers.size() != 1) continue;
       const Node* dq = consumers.front();
       if (!dq || dq->OpType() != "DequantizeLinear" || dq->OutputDefs().size() != 1 ||
@@ -2020,7 +2062,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
   }
   for (auto idx : graph.GetNodesInTopologicalOrder()) {
     const Node* node = graph.GetNode(idx);
-    if (!node) continue;
+    if (!node || !live_nodes.count(node)) continue;
     if (folded_bn_nodes.count(node)) continue;
     auto addit = qdq_add_ops.find(node);
     if (addit != qdq_add_ops.end()) {
@@ -2174,7 +2216,7 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       if (!EnsureTensor(*plan, graph, info.x_q_name)) return nullptr;
       if (!EnsureTensor(*plan, graph, info.w_init_name)) return nullptr;
       const uint32_t n_col_real = (info.Cout + 31u) / 32u;
-      const uint32_t n_col_tiles = n_col_real + (n_col_real & 1u);
+      const uint32_t n_col_tiles = n_col_real;
       const std::vector<int64_t> scale_shape = {static_cast<int64_t>(n_col_tiles) * 32};
       const float pad_scale =
           (info.Cout > 0 && info.w_scale[0] > 0.0f) ? info.w_scale[0] : 0.01f;

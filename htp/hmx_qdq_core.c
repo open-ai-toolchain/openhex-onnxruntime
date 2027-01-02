@@ -446,14 +446,18 @@ void openhex_qdq_pack_conv_w_direct(uint8_t *tiles, int32_t *l1_out,
     const uint32_t n_kt = tap_major ? (taps * n_cb) : qdq_ceil_div(K, 32u);
     const uint32_t n_groups = qdq_ceil_div(n_kt, 64u);
     const uint32_t n_col_real = qdq_ceil_div(Cout, 32u);
-    const uint32_t n_col_tiles = n_col_real + (n_col_real & 1u);
+    const uint32_t n_col_tiles = n_col_real;
     memset(tiles, 0, (size_t) n_col_tiles * n_kt * 1024u);
     for (uint32_t i = 0; i < n_col_tiles * 32u; ++i) wscale_out[i] = w_scale[i];
 
     for (uint32_t ct = 0; ct < n_col_real; ++ct) {
+        const bool tail_odd = ((n_col_real & 1u) != 0u && ct + 1u == n_col_real);
         for (uint32_t kt = 0; kt < n_kt; ++kt) {
-            uint8_t *tile = tiles + ((size_t) (ct >> 1) * n_kt + kt) * 2048u +
-                            (size_t) (ct & 1u) * 1024u;
+            const size_t tile_off = tail_odd
+                ? ((size_t) (ct >> 1) * n_kt * 2048u + (size_t) kt * 1024u)
+                : (((size_t) (ct >> 1) * n_kt + kt) * 2048u +
+                   (size_t) (ct & 1u) * 1024u);
+            uint8_t *tile = tiles + tile_off;
             const uint32_t tap = tap_major ? (kt / n_cb) : 0u;
             const uint32_t cb = tap_major ? (kt % n_cb) : 0u;
             for (uint32_t p = 0; p < 8u; ++p) {
@@ -519,15 +523,6 @@ void openhex_qdq_pack_conv_w_direct(uint8_t *tiles, int32_t *l1_out,
                 sum_out[goff + col] = sw;
                 l1_out[goff + col] = l1;
             }
-        }
-    }
-    if (n_col_real & 1u) {
-        const uint32_t dct = n_col_real;
-        for (uint32_t g = 0; g < n_groups; ++g) {
-            const size_t doff = ((size_t) dct * n_groups + g) * 32u;
-            const size_t soff = ((size_t) (dct - 1u) * n_groups + g) * 32u;
-            memcpy(l1_out + doff, l1_out + soff, 32u * sizeof(int32_t));
-            memcpy(sum_out + doff, sum_out + soff, 32u * sizeof(int32_t));
         }
     }
     asm volatile("syncht" ::: "memory");

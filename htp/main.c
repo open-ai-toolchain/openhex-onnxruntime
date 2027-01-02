@@ -109,7 +109,7 @@ static int g_hmx_locked = 0;
 // cannot be cached safely, the whole cache is dropped so the op can use the
 // full VTCM for scratch (safe fallback for large models).
 #define WCACHE_MAX_ENTRIES 128
-#define WCACHE_BUDGET (6u * 1024u * 1024u)
+#define WCACHE_BUDGET (8u * 1024u * 1024u)
 struct WCacheEntry { uint64_t key; uint32_t off; uint32_t bytes; };
 static struct WCacheEntry g_wcache[WCACHE_MAX_ENTRIES];
 static int g_wcache_n = 0;
@@ -137,7 +137,7 @@ static uint8_t *wcache_acquire(uint64_t key, size_t bytes, size_t min_scratch) {
     }
   }
   const size_t new_used = g_wcache_used + need;
-  const size_t scratch_guard = 3200u * 1024u;
+  const size_t scratch_guard = 1600u * 1024u;
   const size_t cap = (g_vtcm_size > scratch_guard)
                          ? (g_vtcm_size - scratch_guard)
                          : (g_vtcm_size / 2u);

@@ -116,6 +116,13 @@ static int g_wcache_n = 0;
 static size_t g_wcache_used = 0;
 
 static void wcache_clear(void) { g_wcache_n = 0; g_wcache_used = 0; }
+static void wcache_evict_to(size_t max_used) {
+  while (g_wcache_n > 0 && g_wcache_used > max_used) {
+    --g_wcache_n;
+    const size_t b = (g_wcache[g_wcache_n].bytes + 2047u) & ~(size_t)2047u;
+    g_wcache_used = (g_wcache_used > b) ? (g_wcache_used - b) : 0;
+  }
+}
 static size_t wcache_used_bytes(void) { return g_wcache_used; }
 
 static uint8_t *wcache_acquire(uint64_t key, size_t bytes, size_t min_scratch) {
@@ -2617,8 +2624,10 @@ static int op_conv2d_qdq(const openhex_htp_desc_t *d) {
   size_t wused = wcache_used_bytes();
   const size_t addoff = wA ? 0u : packed_al;
   if (!wA && wused + addoff + total_scratch > (size_t) g_vtcm_size) {
-    wcache_clear();
-    wused = 0;
+    const size_t need_scratch = addoff + total_scratch;
+    if (need_scratch >= (size_t) g_vtcm_size) return AEE_EFAILED;
+    wcache_evict_to((size_t) g_vtcm_size - need_scratch);
+    wused = g_wcache_used;
   }
   if (wused + addoff + total_scratch > (size_t) g_vtcm_size) return AEE_EFAILED;
   uint8_t *base = g_vtcm_base;

@@ -1754,13 +1754,14 @@ static int op_gemm_hmx_f16(const openhex_htp_desc_t *d) {
 static int op_pack_conv_qdq(const openhex_htp_desc_t *d) {
   if (!g_tail_vtcm && g_vtcm_base) {
     size_t tail_reserve = (size_t) d->attrs[7];
-    if (tail_reserve == 0u) tail_reserve = 1605632u;
-    tail_reserve = (tail_reserve + 2047u) & ~(size_t) 2047u;
-    if (g_vtcm_size > tail_reserve + (3u * 1024u * 1024u)) {
-      g_tail_vtcm = g_vtcm_base;
-      g_vtcm_base += tail_reserve;
-      g_vtcm_size -= tail_reserve;
-      wcache_clear();
+    if (tail_reserve > 0u) {
+      tail_reserve = (tail_reserve + 2047u) & ~(size_t) 2047u;
+      if (g_vtcm_size > tail_reserve + (3u * 1024u * 1024u)) {
+        g_tail_vtcm = g_vtcm_base;
+        g_vtcm_base += tail_reserve;
+        g_vtcm_size -= tail_reserve;
+        wcache_clear();
+      }
     }
   }
   const uint32_t Cout = (uint32_t) d->attrs[0];

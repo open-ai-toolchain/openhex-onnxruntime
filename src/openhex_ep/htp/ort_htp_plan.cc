@@ -1982,6 +1982,19 @@ std::shared_ptr<HtpGraphPlan> BuildOrtHtpPlan(const GraphViewer& graph, const No
       }
     }
     std::vector<const Node*> fused_adds;
+    // Reserve VTCM tail space only for residual Add chains that actually pass
+    // an int16 accumulator tail from one fused Add stage to the next.
+    max_add_tail_bytes = 0;
+    for (const auto& kv : pend) {
+      const PendingAdd& pa = kv.second;
+      if (!pa.has_tail || pa.shape.size() != 4) continue;
+      if (pa.shape[1] <= 0 || pa.shape[2] <= 0 || pa.shape[3] <= 0) continue;
+      const uint64_t nrt = (static_cast<uint64_t>(pa.shape[2]) *
+                            static_cast<uint64_t>(pa.shape[3]) + 63u) / 64u;
+      const uint64_t ncb = (static_cast<uint64_t>(pa.shape[1]) + 31u) / 32u;
+      const uint64_t bytes = nrt * ncb * 2048u * 2u;
+      if (bytes > max_add_tail_bytes) max_add_tail_bytes = static_cast<size_t>(bytes);
+    }
     for (const auto& kv : pend) {
       const Node* add = kv.first;
       const PendingAdd& pa = kv.second;
